@@ -7,6 +7,10 @@ module mhd_mod
 
   private :: cross_production_mhd
   private :: initialise_static_magnetic_field
+  private :: set_tanh_x_static_magnetic_field
+  private :: set_tanh_x_cylindrical
+  private :: build_axis_tanh_profile
+  private :: by_tanh_x
   private :: resolve_electrical_bc
   private :: build_current_ibc
   public  :: initialise_mhd
@@ -296,6 +300,14 @@ contains
     real(WP) :: theta, br, btheta
     real(WP) :: br_l, br_r, btheta_l, btheta_r
 
+    ! A streamwise ramp is a different fill, not a variant of the uniform one: the
+    ! strength changes along x, so every staggered value and every face plane is
+    ! taken from the 1-D axial profile instead of from B_static.
+    if(trim(mh%B_profile) == 'tanh_x') then
+      call set_tanh_x_static_magnetic_field(mh, dm)
+      return
+    end if
+
     mh%bx = mh%B_static(1)
     mh%fbcx_bx(:, :, :) = mh%B_static(1)
     mh%fbcy_bx(:, :, :) = mh%B_static(1)
@@ -407,6 +419,282 @@ contains
 
     return
   end subroutine
+
+!==============================================================================
+!> \brief Impose the streamwise ramp of the transverse field strength.
+!>
+!> The field is B = (0, B_y(x), 0) with
+!>   B_y(x) = B_tanh(1) (1 - tanh[B_tanh(2) (x/B_tanh(3) - B_tanh(4))]) / 2,
+!> so the strength is B_tanh(1) far upstream, half of it at x = a d and zero far
+!> downstream. In a duct that is the y component itself; in a pipe the same
+!> Cartesian field is stored as (r*Br, Btheta) by set_tanh_x_cylindrical.
+!>
+!> build_axis_tanh_profile samples B_y(x) once into mh%B_axis_cc (cell centres)
+!> and mh%B_axis_pt (nodes). Everything below is a copy of those two arrays, so
+!> the profile is written once and both geometries use the same values.
+!>
+!> The profile varies along x only, so div B = dB_y/dy = 0 identically and the
+!> imposed field needs no projection.
+!==============================================================================
+  subroutine set_tanh_x_static_magnetic_field(mh, dm)
+    use udf_type_mod
+    implicit none
+    type(t_mhd),    intent(inout) :: mh
+    type(t_domain), intent(in)    :: dm
+
+    integer :: i, j, k, ig, nx
+
+    call build_axis_tanh_profile(mh, dm)
+    nx = size(mh%B_axis_cc)
+
+    if(dm%icoordinate == ICYLINDRICAL) then
+      call set_tanh_x_cylindrical(mh, dm)
+      return
+    end if
+
+    ! Only the y component carries the ramp.
+    mh%bx = ZERO
+    mh%bz = ZERO
+    mh%fbcx_bx(:, :, :) = ZERO
+    mh%fbcy_bx(:, :, :) = ZERO
+    mh%fbcz_bx(:, :, :) = ZERO
+    mh%fbcx_bz(:, :, :) = ZERO
+    mh%fbcy_bz(:, :, :) = ZERO
+    mh%fbcz_bz(:, :, :) = ZERO
+
+    ! by on its own staggered grid: x at cell centres, constant in y and z.
+    do k = 1, dm%dcpc%xsz(3)
+      do j = 1, dm%dcpc%xsz(2)
+        mh%by(:, j, k) = mh%B_axis_cc(dm%dcpc%xst(1) : dm%dcpc%xst(1) + dm%dcpc%xsz(1) - 1)
+      end do
+    end do
+
+    ! x faces: nodal values. Slots 1/2 are the two planes, 3/4 the second ghost
+    ! layer, as for the uniform fill.
+    mh%fbcx_by(:, :, 1) = mh%B_axis_pt(1)
+    mh%fbcx_by(:, :, 2) = mh%B_axis_pt(nx + 1)
+    mh%fbcx_by(:, :, 3) = mh%B_axis_pt(1)
+    mh%fbcx_by(:, :, 4) = mh%B_axis_pt(nx + 1)
+
+    ! y faces: layout is (x, slot, z), x still at cell centres.
+    do k = 1, dm%dcpc%ysz(3)
+      do i = 1, dm%dcpc%ysz(1)
+        ig = dm%dcpc%yst(1) + i - 1
+        mh%fbcy_by(i, :, k) = mh%B_axis_cc(ig)
+      end do
+    end do
+
+    ! z faces: layout is (x, y, slot).
+    do j = 1, dm%dcpc%zsz(2)
+      do i = 1, dm%dcpc%zsz(1)
+        ig = dm%dcpc%zst(1) + i - 1
+        mh%fbcz_by(i, j, :) = mh%B_axis_cc(ig)
+      end do
+    end do
+
+    return
+  end subroutine set_tanh_x_static_magnetic_field
+
+!==============================================================================
+!> \brief Sample the tanh ramp into the 1-D axial arrays.
+!>
+!> Sizes are nc(1) at cell centres and nc(1)+1 at nodes, in the global axial
+!> index, so each rank indexes them with its own offset and nothing is
+!> communicated. The ramp does not wrap, so a periodic x is accepted only when
+!> the two ends agree (gamma = 0, i.e. a uniform field, is the useful case);
+!> otherwise the wrap would put a jump at the boundary.
+!==============================================================================
+  subroutine build_axis_tanh_profile(mh, dm)
+    use mpi_mod, only : nrank
+    use print_msg_mod
+    use udf_type_mod
+    implicit none
+    type(t_mhd),    intent(inout) :: mh
+    type(t_domain), intent(in)    :: dm
+
+    integer :: i, nx
+    real(WP) :: dx, bmax, tol
+
+    nx = dm%nc(1)
+    dx = dm%h(1)
+
+    if(allocated(mh%B_axis_cc)) deallocate(mh%B_axis_cc)
+    if(allocated(mh%B_axis_pt)) deallocate(mh%B_axis_pt)
+    allocate(mh%B_axis_cc(nx), mh%B_axis_pt(nx + 1))
+
+    do i = 1, nx
+      mh%B_axis_cc(i) = by_tanh_x((real(i - 1, WP) + HALF) * dx, mh%B_tanh)
+    end do
+    do i = 1, nx + 1
+      mh%B_axis_pt(i) = by_tanh_x(real(i - 1, WP) * dx, mh%B_tanh)
+    end do
+
+    if(dm%is_periodic(1)) then
+      bmax = maxval(abs(mh%B_axis_pt))
+      tol  = 1.0e-6_WP * bmax
+      if(abs(mh%B_axis_pt(1) - mh%B_axis_pt(nx + 1)) > tol) call Print_error_msg( &
+        "B_profile = 'tanh_x' on a periodic x needs a ramp that closes: B_y at x = 0 "// &
+        'and at x = lxx differ, so the periodic wrap would put a jump at the boundary. '// &
+        'Use a non-periodic x, or gamma = 0 for a uniform field.')
+    end if
+
+    if(nrank == 0) then
+      if(mh%B_tanh(2) > ZERO) then
+        if(mh%B_tanh(3) / mh%B_tanh(2) < THREE * dx) call Print_warning_msg( &
+          'B_profile tanh_x: the transition width a/gamma is under three cells; the ramp is grid-limited.')
+      end if
+      write (*, '(2X, A56, 2F15.8)') 'B_y at x = 0 and x = lxx:', mh%B_axis_pt(1), mh%B_axis_pt(nx + 1)
+    end if
+
+    return
+  end subroutine build_axis_tanh_profile
+
+!==============================================================================
+!> \brief tanh_x in a pipe or annulus: the pipe sits in (0, B_y(x), 0).
+!>
+!> With y = r cos(theta), z = r sin(theta) the local components are
+!>   Br(x, theta)     =  B_y(x) cos(theta)
+!>   Btheta(x, theta) = -B_y(x) sin(theta)
+!> stored as the uniform branch stores B_static: by = r * Br (the qy storage
+!> convention) and bz = Btheta. Every evaluation is therefore that branch with
+!> the scalar B_static(2) replaced by B_y at the same axial position.
+!==============================================================================
+  subroutine set_tanh_x_cylindrical(mh, dm)
+    use math_mod
+    use udf_type_mod
+    implicit none
+    type(t_mhd),    intent(inout) :: mh
+    type(t_domain), intent(in)    :: dm
+
+    integer :: i, j, k, ig, jj, kk, jmax, nx
+    real(WP) :: theta, byx, by_l, by_r
+
+    nx = size(mh%B_axis_cc)
+    by_l = mh%B_axis_pt(1)
+    by_r = mh%B_axis_pt(nx + 1)
+
+    ! No axial component, so bx and every bx face plane vanish.
+    mh%bx = ZERO
+    mh%fbcx_bx(:, :, :) = ZERO
+    mh%fbcy_bx(:, :, :) = ZERO
+    mh%fbcz_bx(:, :, :) = ZERO
+
+    ! by = r * Br on the qy grid, theta at cell centres.
+    do k = 1, dm%dcpc%xsz(3)
+      kk = dm%dcpc%xst(3) + k - 1
+      theta = (real(kk - 1, WP) + HALF) * dm%h(3)
+      do i = 1, dm%dcpc%xsz(1)
+        ig = dm%dcpc%xst(1) + i - 1
+        byx = mh%B_axis_cc(ig)
+        do j = 1, dm%dcpc%xsz(2)
+          jj = dm%dcpc%xst(2) + j - 1
+          mh%by(i, j, k) = dm%rp(jj) * byx * cos_wp(theta)
+        end do
+      end do
+    end do
+
+    ! bz = Btheta on the z-point grid, theta at nodes.
+    do k = 1, dm%dccp%xsz(3)
+      kk = dm%dccp%xst(3) + k - 1
+      theta = real(kk - 1, WP) * dm%h(3)
+      do j = 1, dm%dccp%xsz(2)
+        do i = 1, dm%dccp%xsz(1)
+          ig = dm%dccp%xst(1) + i - 1
+          mh%bz(i, j, k) = -mh%B_axis_cc(ig) * sin_wp(theta)
+        end do
+      end do
+    end do
+
+    ! x faces: the two axial planes, at x = 0 and x = lxx.
+    do k = 1, dm%dcpc%xsz(3)
+      kk = dm%dcpc%xst(3) + k - 1
+      theta = (real(kk - 1, WP) + HALF) * dm%h(3)
+      do j = 1, dm%dcpc%xsz(2)
+        jj = dm%dcpc%xst(2) + j - 1
+        mh%fbcx_by(1, j, k) = dm%rp(jj) * by_l * cos_wp(theta)
+        mh%fbcx_by(2, j, k) = dm%rp(jj) * by_r * cos_wp(theta)
+        mh%fbcx_by(3, j, k) = mh%fbcx_by(1, j, k)
+        mh%fbcx_by(4, j, k) = mh%fbcx_by(2, j, k)
+      end do
+    end do
+    do k = 1, dm%dccp%xsz(3)
+      kk = dm%dccp%xst(3) + k - 1
+      theta = real(kk - 1, WP) * dm%h(3)
+      mh%fbcx_bz(1, :, k) = -by_l * sin_wp(theta)
+      mh%fbcx_bz(2, :, k) = -by_r * sin_wp(theta)
+      mh%fbcx_bz(3, :, k) = mh%fbcx_bz(1, :, k)
+      mh%fbcx_bz(4, :, k) = mh%fbcx_bz(2, :, k)
+    end do
+
+    ! y faces: r = rp(1) and rp(jmax), as in the uniform branch.
+    jmax = dm%dcpc%yst(2) + dm%dcpc%ysz(2) - 1
+    do k = 1, dm%dcpc%ysz(3)
+      kk = dm%dcpc%yst(3) + k - 1
+      theta = (real(kk - 1, WP) + HALF) * dm%h(3)
+      do i = 1, dm%dcpc%ysz(1)
+        ig = dm%dcpc%yst(1) + i - 1
+        byx = mh%B_axis_cc(ig)
+        mh%fbcy_by(i, 1, k) = dm%rp(1)    * byx * cos_wp(theta)
+        mh%fbcy_by(i, 2, k) = dm%rp(jmax) * byx * cos_wp(theta)
+        mh%fbcy_by(i, 3, k) = mh%fbcy_by(i, 1, k)
+        mh%fbcy_by(i, 4, k) = mh%fbcy_by(i, 2, k)
+      end do
+    end do
+    do k = 1, dm%dccp%ysz(3)
+      kk = dm%dccp%yst(3) + k - 1
+      theta = real(kk - 1, WP) * dm%h(3)
+      do i = 1, dm%dccp%ysz(1)
+        ig = dm%dccp%yst(1) + i - 1
+        byx = mh%B_axis_cc(ig)
+        mh%fbcy_bz(i, 1, k) = -byx * sin_wp(theta)
+        mh%fbcy_bz(i, 2, k) = mh%fbcy_bz(i, 1, k)
+        mh%fbcy_bz(i, 3, k) = mh%fbcy_bz(i, 1, k)
+        mh%fbcy_bz(i, 4, k) = mh%fbcy_bz(i, 1, k)
+      end do
+    end do
+
+    ! z faces: theta = 0 and theta = lzz.
+    do j = 1, dm%dcpc%zsz(2)
+      jj = dm%dcpc%zst(2) + j - 1
+      do i = 1, dm%dcpc%zsz(1)
+        ig = dm%dcpc%zst(1) + i - 1
+        byx = mh%B_axis_cc(ig)
+        mh%fbcz_by(i, j, 1) = dm%rp(jj) * byx * cos_wp(ZERO)
+        mh%fbcz_by(i, j, 2) = dm%rp(jj) * byx * cos_wp(dm%lzz)
+        mh%fbcz_by(i, j, 3) = mh%fbcz_by(i, j, 1)
+        mh%fbcz_by(i, j, 4) = mh%fbcz_by(i, j, 2)
+      end do
+    end do
+    do j = 1, dm%dccp%zsz(2)
+      do i = 1, dm%dccp%zsz(1)
+        ig = dm%dccp%zst(1) + i - 1
+        byx = mh%B_axis_cc(ig)
+        mh%fbcz_bz(i, j, 1) = -byx * sin_wp(ZERO)
+        mh%fbcz_bz(i, j, 2) = -byx * sin_wp(dm%lzz)
+        mh%fbcz_bz(i, j, 3) = mh%fbcz_bz(i, j, 1)
+        mh%fbcz_bz(i, j, 4) = mh%fbcz_bz(i, j, 2)
+      end do
+    end do
+
+    return
+  end subroutine set_tanh_x_cylindrical
+
+!==============================================================================
+!> \brief Transverse field strength of the tanh ramp on the axis at x.
+!>
+!> p = (B_inlet, gamma, a, d); gamma = 0 gives the uniform value B_inlet/2
+!> exactly, which is what makes that case a bit-identical control for the
+!> uniform fill.
+!==============================================================================
+  function by_tanh_x(x, p) result(by)
+    use math_mod, only : tanh_wp
+    implicit none
+    real(WP), intent(in) :: x, p(4)
+    real(WP) :: by
+
+    by = p(1) * (ONE - tanh_wp(p(2) * (x / p(3) - p(4)))) * HALF
+    return
+  end function by_tanh_x
 
   subroutine cross_production_mhd(fl, mh, ab_cross_x, ab_cross_y, ab_cross_z, str, dm)
     use bc_dirichlet_mod

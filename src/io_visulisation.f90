@@ -828,6 +828,12 @@ contains
     call write_visu_file_begin(dm, visuname, iter)
     call write_visu_field_bin_and_xdmf(dm, mh%ep, 'electric_potential', visuname, iter, N_DIRECTION)
 
+    ! The imposed field: with B_profile /= 'uniform' these carry the ramp, which
+    ! is otherwise invisible in the output.
+    call write_visu_field_bin_and_xdmf(dm, mh%bx, 'bx_imposed', visuname, iter, X_DIRECTION, opt_ibc=mh%ibcx_bx)
+    call write_visu_field_bin_and_xdmf(dm, mh%by, 'by_imposed', visuname, iter, Y_DIRECTION, opt_ibc=mh%ibcy_by)
+    call write_visu_field_bin_and_xdmf(dm, mh%bz, 'bz_imposed', visuname, iter, Z_DIRECTION, opt_ibc=mh%ibcz_bz)
+
     call write_visu_field_bin_and_xdmf(dm, mh%jx, 'jx_current', visuname, iter, X_DIRECTION, opt_ibc=mh%ibcx_jx)
     call write_visu_field_bin_and_xdmf(dm, mh%jy, 'jy_current', visuname, iter, Y_DIRECTION, opt_ibc=mh%ibcy_jy)
     call write_visu_field_bin_and_xdmf(dm, mh%jz, 'jz_current', visuname, iter, Z_DIRECTION, opt_ibc=mh%ibcz_jz)

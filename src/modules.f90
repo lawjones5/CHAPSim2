@@ -1091,6 +1091,22 @@ module udf_type_mod
     real(WP) :: NStuart
     real(WP) :: NHartmn
     real(WP) :: B_static(3) ! scaled B.
+    ! The imposed field may vary along the duct axis. 'uniform' stamps B_static
+    ! everywhere, which reproduces the historical behaviour exactly. 'tanh_x'
+    ! imposes the streamwise ramp
+    !   B_y(x) = B_tanh(1) * (1 - tanh[B_tanh(2) * (x / B_tanh(3) - B_tanh(4))]) / 2
+    ! with Bx = Bz = 0, i.e. the transverse strength falls from B_tanh(1) far
+    ! upstream to zero far downstream. The strength is sampled once into the two
+    ! 1-D arrays below and every staggered value is copied from them; see
+    ! build_axis_tanh_profile in eq_mhd.f90.
+    character(len = 16) :: B_profile = 'uniform'
+    ! B_tanh = (B_inlet, gamma, a, d): inlet strength, sharpness, length scale
+    ! and dimensionless centre of the transition.
+    real(WP) :: B_tanh(4) = 0.0_WP
+    ! Axial strength of the imposed field, global in x: B_axis_cc(1:nc(1)) at cell
+    ! centres, B_axis_pt(1:nc(1)+1) at nodes. Allocated only for a varying profile.
+    real(WP), allocatable :: B_axis_cc(:)
+    real(WP), allocatable :: B_axis_pt(:)
     real(WP), allocatable :: ep(:, :, :) ! electric potential, scalar
     real(WP), allocatable :: jx(:, :, :) ! current density in x
     real(WP), allocatable :: jy(:, :, :) ! current density in y

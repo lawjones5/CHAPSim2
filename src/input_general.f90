@@ -1780,6 +1780,30 @@ contains
           call Print_error_msg('Please provide either Stuart Number or Hartmann Number')
           mhd(1)%iterfrom = flow(1)%iterfrom
           !------------------------------------------------------------------------------
+          ! Optional streamwise profile of the imposed field. When B_profile is absent
+          ! the field is uniform, which is what every input written before this key
+          ! did; only the transverse (y) component carries the profile.
+          !------------------------------------------------------------------------------
+          mhd(1)%B_profile = 'uniform'
+          section_idx = section_find_key(section_keys, section_n, 'B_profile')
+          if(section_idx > 0) then
+            call extract_input_value(section_values(section_idx), varname)
+            mhd(1)%B_profile = trim(lowercase(adjustl(varname)))
+          end if
+          select case(trim(mhd(1)%B_profile))
+          case('uniform')
+            ! nothing more to read
+          case('tanh_x')
+            call section_get_real_array(section_keys, section_values, section_n, secname(1:slen), 'B_tanh', mhd(1)%B_tanh)
+            if(mhd(1)%B_tanh(3) <= ZERO) call Print_error_msg( &
+              'B_tanh: the third entry (length scale a) must be positive.')
+            if(mhd(1)%B_tanh(2) < ZERO) call Print_error_msg( &
+              'B_tanh: the second entry (gamma) must be non-negative.')
+          case default
+            call Print_error_msg('Invalid B_profile '''//trim(mhd(1)%B_profile)// &
+              '''. Supported values: uniform, tanh_x.')
+          end select
+          !------------------------------------------------------------------------------
           ! Electrical boundary condition for the electric potential. Optional; when a
           ! key is absent the side keeps EBC_INHERIT and initialise_mhd copies the
           ! pressure BC, which is what every input written before this key did.
@@ -1798,6 +1822,8 @@ contains
             mhd(i)%ebcx_nominal(:) = mhd(1)%ebcx_nominal(:)
             mhd(i)%ebcy_nominal(:) = mhd(1)%ebcy_nominal(:)
             mhd(i)%ebcz_nominal(:) = mhd(1)%ebcz_nominal(:)
+            mhd(i)%B_profile     = mhd(1)%B_profile
+            mhd(i)%B_tanh(:)     = mhd(1)%B_tanh(:)
           end do
         end if
         if(domain(1)%is_mhd .and. nrank == 0) then
@@ -1809,6 +1835,11 @@ contains
             if(mhd(1)%is_NHartmn) &
             write (*, wrtfmt1r) 'given Hartmann Number :', mhd(i)%NHartmn
             write (*, wrtfmt3r) 'Static Magnetic field :', mhd(i)%B_static(1:3)
+            if(trim(mhd(i)%B_profile) /= 'uniform') then
+              write (*, wrtfmt2s) 'Magnetic field profile :', trim(mhd(i)%B_profile)
+              if(trim(mhd(i)%B_profile) == 'tanh_x') &
+                write (*, '(2X, A56, 4F15.8)') 'B_tanh (B_inlet, gamma, a, d):', mhd(i)%B_tanh(1:4)
+            end if
           end do
         else if(nrank == 0) then
          call Print_note_msg(' MHD is not considered. ')

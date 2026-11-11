@@ -7,12 +7,17 @@ module mhd_mod
 
   private :: cross_production_mhd
   private :: initialise_static_magnetic_field
-  private :: set_tanh_x_static_magnetic_field
-  private :: set_tanh_x_cylindrical
-  private :: build_axis_tanh_profile
+  private :: set_axis_b_arrays
+  private :: check_axis_b_profile
+  private :: set_axis_duct
+  private :: set_axis_cylindrical
+  private :: read_axis_b_array
+  private :: interp_axis_profile
   private :: by_tanh_x
   private :: resolve_electrical_bc
   private :: build_current_ibc
+  public  :: set_axis_b_field
+  public  :: build_axis_b_profile
   public  :: initialise_mhd
   public  :: compute_Lorentz_force
   public  :: check_current_conservation
@@ -300,11 +305,15 @@ contains
     real(WP) :: theta, br, btheta
     real(WP) :: br_l, br_r, btheta_l, btheta_r
 
-    ! A streamwise ramp is a different fill, not a variant of the uniform one: the
-    ! strength changes along x, so every staggered value and every face plane is
-    ! taken from the 1-D axial profile instead of from B_static.
-    if(trim(mh%B_profile) == 'tanh_x') then
-      call set_tanh_x_static_magnetic_field(mh, dm)
+    ! A streamwise profile is a different fill, not a variant of the uniform one:
+    ! every staggered value and every face plane comes from the 1-D axial array.
+    if(trim(mh%B_profile) == 'axis' .or. trim(mh%B_profile) == 'tanh_x') then
+      ! 'tanh_x' is the legacy spelling of the tanh ramp.
+      if(trim(mh%B_profile) == 'tanh_x') then
+        mh%B_axis_function    = 'tanh'
+        mh%B_axis_params(1:4) = mh%B_tanh(1:4)
+      end if
+      call set_axis_b_field(mh, dm)
       return
     end if
 
@@ -421,38 +430,205 @@ contains
   end subroutine
 
 !==============================================================================
-!> \brief Impose the streamwise ramp of the transverse field strength.
+!> \brief Impose the transverse field from a 1-D axial strength profile.
 !>
-!> The field is B = (0, B_y(x), 0) with
-!>   B_y(x) = B_tanh(1) (1 - tanh[B_tanh(2) (x/B_tanh(3) - B_tanh(4))]) / 2,
-!> so the strength is B_tanh(1) far upstream, half of it at x = a d and zero far
-!> downstream. In a duct that is the y component itself; in a pipe the same
-!> Cartesian field is stored as (r*Br, Btheta) by set_tanh_x_cylindrical.
+!> The imposed field is B = (0, B(x), 0): B(x) is a 1-D array of field strength
+!> along the duct axis, used as the equivalent y component of the field. Nothing
+!> downstream knows where that array came from, so the electric potential and the
+!> Lorentz force follow from any profile with no further change to the solver.
 !>
-!> build_axis_tanh_profile samples B_y(x) once into mh%B_axis_cc (cell centres)
-!> and mh%B_axis_pt (nodes). Everything below is a copy of those two arrays, so
-!> the profile is written once and both geometries use the same values.
+!> The array may be handed in directly - bcc at axial cell centres (1:nc(1)),
+!> bpt at axial nodes (1:nc(1)+1) - which is the seam a new analytic function, an
+!> external FE model or a measured field should use. When the arguments are
+!> absent the profile is built from the [mhd] keys by build_axis_b_profile.
 !>
 !> The profile varies along x only, so div B = dB_y/dy = 0 identically and the
-!> imposed field needs no projection.
+!> imposed field needs no projection. A periodic x needs the profile to close,
+!> B(0) = B(lxx), or the wrap puts a jump at the boundary; see
+!> check_axis_b_profile.
 !==============================================================================
-  subroutine set_tanh_x_static_magnetic_field(mh, dm)
+  subroutine set_axis_b_field(mh, dm, bcc, bpt)
+    use print_msg_mod
+    use udf_type_mod
+    implicit none
+    type(t_mhd),    intent(inout) :: mh
+    type(t_domain), intent(in)    :: dm
+    real(WP),       intent(in), optional :: bcc(:)   ! strength at cell centres
+    real(WP),       intent(in), optional :: bpt(:)   ! strength at nodes
+
+    if(present(bcc) .or. present(bpt)) then
+      if(.not. (present(bcc) .and. present(bpt))) call Print_error_msg( &
+        'set_axis_b_field: pass both the cell-centre and the node array, or neither.')
+      ! Nothing was built from the input: label the source so the echo is honest.
+      mh%B_axis_function = 'array'
+      call set_axis_b_arrays(mh, dm, bcc, bpt)
+    else
+      call build_axis_b_profile(mh, dm)
+    end if
+
+    if(dm%icoordinate == ICYLINDRICAL) then
+      call set_axis_cylindrical(mh, dm)
+    else
+      call set_axis_duct(mh, dm)
+    end if
+    return
+  end subroutine set_axis_b_field
+
+!==============================================================================
+!> \brief Take a caller-supplied 1-D profile: validate it and store it.
+!>
+!> This is the porting seam. A new function produces B on the two axial grids
+!> however it likes and calls set_axis_b_field with them; from that point on the
+!> fill, the potential solve and the Lorentz force are the same code path as the
+!> built-in profiles.
+!==============================================================================
+  subroutine set_axis_b_arrays(mh, dm, bcc, bpt)
+    use print_msg_mod
+    use udf_type_mod
+    implicit none
+    type(t_mhd),    intent(inout) :: mh
+    type(t_domain), intent(in)    :: dm
+    real(WP),       intent(in)    :: bcc(:)
+    real(WP),       intent(in)    :: bpt(:)
+
+    integer :: nx
+    character(len = 256) :: msg
+
+    nx = dm%nc(1)
+    if(size(bcc) /= nx .or. size(bpt) /= nx + 1) then
+      write (msg, '(A, I0, A, I0, A, I0, A, I0, A)') &
+        'Axial B profile: received ', size(bcc), ' cell-centre and ', size(bpt), &
+        ' node values, but this domain needs ', nx, ' and ', nx + 1, '.'
+      call Print_error_msg(trim(msg))
+    end if
+
+    if(allocated(mh%B_axis_cc)) deallocate(mh%B_axis_cc)
+    if(allocated(mh%B_axis_pt)) deallocate(mh%B_axis_pt)
+    allocate(mh%B_axis_cc(nx), mh%B_axis_pt(nx + 1))
+    mh%B_axis_cc(:) = bcc(1:nx)
+    mh%B_axis_pt(:) = bpt(1:nx + 1)
+
+    call check_axis_b_profile(mh, dm)
+    return
+  end subroutine set_axis_b_arrays
+
+!==============================================================================
+!> \brief Build the 1-D axial arrays from the [mhd] keys.
+!>
+!> 'tanh' evaluates the analytic ramp, 'file' reads a 1-D array from
+!> B_axis_file. A new analytic profile is one more case here plus one function
+!> that fills the arrays; everything downstream is unchanged.
+!==============================================================================
+  subroutine build_axis_b_profile(mh, dm)
+    use mpi_mod, only : nrank
+    use print_msg_mod
     use udf_type_mod
     implicit none
     type(t_mhd),    intent(inout) :: mh
     type(t_domain), intent(in)    :: dm
 
-    integer :: i, j, k, ig, nx
+    integer :: i, nx
+    real(WP) :: dx
+    real(WP), allocatable :: bcc(:), bpt(:)
 
-    call build_axis_tanh_profile(mh, dm)
+    nx = dm%nc(1)
+    dx = dm%h(1)
+
+    allocate(bcc(nx), bpt(nx + 1))
+
+    select case(trim(mh%B_axis_function))
+    case('tanh')
+      do i = 1, nx
+        bcc(i) = by_tanh_x((real(i - 1, WP) + HALF) * dx, mh%B_axis_params)
+      end do
+      do i = 1, nx + 1
+        bpt(i) = by_tanh_x(real(i - 1, WP) * dx, mh%B_axis_params)
+      end do
+      ! A transition thinner than three cells is grid-limited; say so up front.
+      if(nrank == 0) then
+        if(mh%B_axis_params(2) > ZERO) then
+          if(mh%B_axis_params(3) / mh%B_axis_params(2) < THREE * dx) call Print_warning_msg( &
+            'B_axis_function tanh: the transition width a/gamma is under three cells; the ramp is grid-limited.')
+        end if
+      end if
+    case('file')
+      call read_axis_b_array(mh, dm, bcc, bpt)
+    case default
+      call Print_error_msg('Invalid B_axis_function '''//trim(mh%B_axis_function)// &
+        '''. Supported values: tanh, file.')
+    end select
+
+    ! The same entry point an external caller uses, so the seam is exercised by every
+    ! run: validate, store, and report.
+    call set_axis_b_arrays(mh, dm, bcc, bpt)
+    deallocate(bcc, bpt)
+    return
+  end subroutine build_axis_b_profile
+
+!==============================================================================
+!> \brief Validate the stored axial arrays and report what was imposed.
+!>
+!> Shared by every producer, so a caller-supplied array gets exactly the same
+!> checks as the built-in ones: finite values, and a profile that closes when x
+!> is periodic.
+!==============================================================================
+  subroutine check_axis_b_profile(mh, dm)
+    use mpi_mod, only : nrank
+    use print_msg_mod
+    use udf_type_mod
+    implicit none
+    type(t_mhd),    intent(in) :: mh
+    type(t_domain), intent(in) :: dm
+
+    integer :: i, nx
+    real(WP) :: bmax, tol
+
     nx = size(mh%B_axis_cc)
+    do i = 1, nx + 1
+      if(mh%B_axis_pt(i) /= mh%B_axis_pt(i) .or. abs(mh%B_axis_pt(i)) > huge(ONE)) &
+        call Print_error_msg('Axial B profile: a non-finite value was supplied at an axial node.')
+    end do
+    do i = 1, nx
+      if(mh%B_axis_cc(i) /= mh%B_axis_cc(i) .or. abs(mh%B_axis_cc(i)) > huge(ONE)) &
+        call Print_error_msg('Axial B profile: a non-finite value was supplied at an axial cell centre.')
+    end do
 
-    if(dm%icoordinate == ICYLINDRICAL) then
-      call set_tanh_x_cylindrical(mh, dm)
-      return
+    if(dm%is_periodic(1)) then
+      bmax = maxval(abs(mh%B_axis_pt))
+      tol  = 1.0e-6_WP * bmax
+      if(abs(mh%B_axis_pt(1) - mh%B_axis_pt(nx + 1)) > tol) call Print_error_msg( &
+        'Axial B profile on a periodic x needs a profile that closes: the strength at '// &
+        'x = 0 and at x = lxx differ, so the periodic wrap would put a jump at the '// &
+        'boundary. Use a non-periodic x, or a profile that returns to its inlet value.')
     end if
 
-    ! Only the y component carries the ramp.
+    if(nrank == 0) then
+      write (*, '(2X, A56, A)')      'Axial B profile:', trim(mh%B_axis_function)
+      if(trim(mh%B_axis_function) == 'file') &
+        write (*, '(2X, A56, A)')    'Axial B profile file:', trim(mh%B_axis_file)
+      write (*, '(2X, A56, 2F15.8)') 'B at x = 0 and x = lxx:', mh%B_axis_pt(1), mh%B_axis_pt(nx + 1)
+      write (*, '(2X, A56, 2F15.8)') 'B min and max:', minval(mh%B_axis_pt), maxval(mh%B_axis_pt)
+    end if
+    return
+  end subroutine check_axis_b_profile
+
+!==============================================================================
+!> \brief Fill a duct (Cartesian) from the 1-D axial arrays.
+!>
+!> by sits on (x cell centre, y node, z node); every value is constant along y
+!> and z, so one array fills the whole field and the three face planes need no
+!> interpolation. bx and bz, and their face planes, are zero.
+!==============================================================================
+  subroutine set_axis_duct(mh, dm)
+    use udf_type_mod
+    implicit none
+    type(t_mhd),    intent(inout) :: mh
+    type(t_domain), intent(in)    :: dm
+
+    integer :: j, k, ig, nx
+
+    nx = size(mh%B_axis_cc)
+
     mh%bx = ZERO
     mh%bz = ZERO
     mh%fbcx_bx(:, :, :) = ZERO
@@ -462,7 +638,6 @@ contains
     mh%fbcy_bz(:, :, :) = ZERO
     mh%fbcz_bz(:, :, :) = ZERO
 
-    ! by on its own staggered grid: x at cell centres, constant in y and z.
     do k = 1, dm%dcpc%xsz(3)
       do j = 1, dm%dcpc%xsz(2)
         mh%by(:, j, k) = mh%B_axis_cc(dm%dcpc%xst(1) : dm%dcpc%xst(1) + dm%dcpc%xsz(1) - 1)
@@ -470,7 +645,7 @@ contains
     end do
 
     ! x faces: nodal values. Slots 1/2 are the two planes, 3/4 the second ghost
-    ! layer, as for the uniform fill.
+    ! layer, exactly as for the uniform fill.
     mh%fbcx_by(:, :, 1) = mh%B_axis_pt(1)
     mh%fbcx_by(:, :, 2) = mh%B_axis_pt(nx + 1)
     mh%fbcx_by(:, :, 3) = mh%B_axis_pt(1)
@@ -478,88 +653,36 @@ contains
 
     ! y faces: layout is (x, slot, z), x still at cell centres.
     do k = 1, dm%dcpc%ysz(3)
-      do i = 1, dm%dcpc%ysz(1)
-        ig = dm%dcpc%yst(1) + i - 1
-        mh%fbcy_by(i, :, k) = mh%B_axis_cc(ig)
+      do j = 1, dm%dcpc%ysz(1)
+        ig = dm%dcpc%yst(1) + j - 1
+        mh%fbcy_by(j, :, k) = mh%B_axis_cc(ig)
       end do
     end do
 
     ! z faces: layout is (x, y, slot).
-    do j = 1, dm%dcpc%zsz(2)
-      do i = 1, dm%dcpc%zsz(1)
-        ig = dm%dcpc%zst(1) + i - 1
-        mh%fbcz_by(i, j, :) = mh%B_axis_cc(ig)
+    do k = 1, dm%dcpc%zsz(2)
+      do j = 1, dm%dcpc%zsz(1)
+        ig = dm%dcpc%zst(1) + j - 1
+        mh%fbcz_by(j, k, :) = mh%B_axis_cc(ig)
       end do
     end do
 
     return
-  end subroutine set_tanh_x_static_magnetic_field
+  end subroutine set_axis_duct
 
 !==============================================================================
-!> \brief Sample the tanh ramp into the 1-D axial arrays.
+!> \brief Fill a pipe or annulus from the 1-D axial arrays.
 !>
-!> Sizes are nc(1) at cell centres and nc(1)+1 at nodes, in the global axial
-!> index, so each rank indexes them with its own offset and nothing is
-!> communicated. The ramp does not wrap, so a periodic x is accepted only when
-!> the two ends agree (gamma = 0, i.e. a uniform field, is the useful case);
-!> otherwise the wrap would put a jump at the boundary.
-!==============================================================================
-  subroutine build_axis_tanh_profile(mh, dm)
-    use mpi_mod, only : nrank
-    use print_msg_mod
-    use udf_type_mod
-    implicit none
-    type(t_mhd),    intent(inout) :: mh
-    type(t_domain), intent(in)    :: dm
-
-    integer :: i, nx
-    real(WP) :: dx, bmax, tol
-
-    nx = dm%nc(1)
-    dx = dm%h(1)
-
-    if(allocated(mh%B_axis_cc)) deallocate(mh%B_axis_cc)
-    if(allocated(mh%B_axis_pt)) deallocate(mh%B_axis_pt)
-    allocate(mh%B_axis_cc(nx), mh%B_axis_pt(nx + 1))
-
-    do i = 1, nx
-      mh%B_axis_cc(i) = by_tanh_x((real(i - 1, WP) + HALF) * dx, mh%B_tanh)
-    end do
-    do i = 1, nx + 1
-      mh%B_axis_pt(i) = by_tanh_x(real(i - 1, WP) * dx, mh%B_tanh)
-    end do
-
-    if(dm%is_periodic(1)) then
-      bmax = maxval(abs(mh%B_axis_pt))
-      tol  = 1.0e-6_WP * bmax
-      if(abs(mh%B_axis_pt(1) - mh%B_axis_pt(nx + 1)) > tol) call Print_error_msg( &
-        "B_profile = 'tanh_x' on a periodic x needs a ramp that closes: B_y at x = 0 "// &
-        'and at x = lxx differ, so the periodic wrap would put a jump at the boundary. '// &
-        'Use a non-periodic x, or gamma = 0 for a uniform field.')
-    end if
-
-    if(nrank == 0) then
-      if(mh%B_tanh(2) > ZERO) then
-        if(mh%B_tanh(3) / mh%B_tanh(2) < THREE * dx) call Print_warning_msg( &
-          'B_profile tanh_x: the transition width a/gamma is under three cells; the ramp is grid-limited.')
-      end if
-      write (*, '(2X, A56, 2F15.8)') 'B_y at x = 0 and x = lxx:', mh%B_axis_pt(1), mh%B_axis_pt(nx + 1)
-    end if
-
-    return
-  end subroutine build_axis_tanh_profile
-
-!==============================================================================
-!> \brief tanh_x in a pipe or annulus: the pipe sits in (0, B_y(x), 0).
-!>
-!> With y = r cos(theta), z = r sin(theta) the local components are
-!>   Br(x, theta)     =  B_y(x) cos(theta)
-!>   Btheta(x, theta) = -B_y(x) sin(theta)
+!> The pipe sits in the Cartesian field (0, B(x), 0). With y = r cos(theta),
+!> z = r sin(theta) the local components are
+!>   Br(x, theta)     =  B(x) cos(theta)
+!>   Btheta(x, theta) = -B(x) sin(theta)
 !> stored as the uniform branch stores B_static: by = r * Br (the qy storage
-!> convention) and bz = Btheta. Every evaluation is therefore that branch with
-!> the scalar B_static(2) replaced by B_y at the same axial position.
+!> convention) and bz = Btheta. Every evaluation is that branch with the scalar
+!> B_static(2) replaced by B at the same axial position, so a uniform array
+!> reproduces the uniform field identically.
 !==============================================================================
-  subroutine set_tanh_x_cylindrical(mh, dm)
+  subroutine set_axis_cylindrical(mh, dm)
     use math_mod
     use udf_type_mod
     implicit none
@@ -567,11 +690,11 @@ contains
     type(t_domain), intent(in)    :: dm
 
     integer :: i, j, k, ig, jj, kk, jmax, nx
-    real(WP) :: theta, byx, by_l, by_r
+    real(WP) :: theta, bx1, b_l, b_r
 
     nx = size(mh%B_axis_cc)
-    by_l = mh%B_axis_pt(1)
-    by_r = mh%B_axis_pt(nx + 1)
+    b_l = mh%B_axis_pt(1)
+    b_r = mh%B_axis_pt(nx + 1)
 
     ! No axial component, so bx and every bx face plane vanish.
     mh%bx = ZERO
@@ -585,10 +708,10 @@ contains
       theta = (real(kk - 1, WP) + HALF) * dm%h(3)
       do i = 1, dm%dcpc%xsz(1)
         ig = dm%dcpc%xst(1) + i - 1
-        byx = mh%B_axis_cc(ig)
+        bx1 = mh%B_axis_cc(ig)
         do j = 1, dm%dcpc%xsz(2)
           jj = dm%dcpc%xst(2) + j - 1
-          mh%by(i, j, k) = dm%rp(jj) * byx * cos_wp(theta)
+          mh%by(i, j, k) = dm%rp(jj) * bx1 * cos_wp(theta)
         end do
       end do
     end do
@@ -611,8 +734,8 @@ contains
       theta = (real(kk - 1, WP) + HALF) * dm%h(3)
       do j = 1, dm%dcpc%xsz(2)
         jj = dm%dcpc%xst(2) + j - 1
-        mh%fbcx_by(1, j, k) = dm%rp(jj) * by_l * cos_wp(theta)
-        mh%fbcx_by(2, j, k) = dm%rp(jj) * by_r * cos_wp(theta)
+        mh%fbcx_by(1, j, k) = dm%rp(jj) * b_l * cos_wp(theta)
+        mh%fbcx_by(2, j, k) = dm%rp(jj) * b_r * cos_wp(theta)
         mh%fbcx_by(3, j, k) = mh%fbcx_by(1, j, k)
         mh%fbcx_by(4, j, k) = mh%fbcx_by(2, j, k)
       end do
@@ -620,8 +743,8 @@ contains
     do k = 1, dm%dccp%xsz(3)
       kk = dm%dccp%xst(3) + k - 1
       theta = real(kk - 1, WP) * dm%h(3)
-      mh%fbcx_bz(1, :, k) = -by_l * sin_wp(theta)
-      mh%fbcx_bz(2, :, k) = -by_r * sin_wp(theta)
+      mh%fbcx_bz(1, :, k) = -b_l * sin_wp(theta)
+      mh%fbcx_bz(2, :, k) = -b_r * sin_wp(theta)
       mh%fbcx_bz(3, :, k) = mh%fbcx_bz(1, :, k)
       mh%fbcx_bz(4, :, k) = mh%fbcx_bz(2, :, k)
     end do
@@ -633,9 +756,9 @@ contains
       theta = (real(kk - 1, WP) + HALF) * dm%h(3)
       do i = 1, dm%dcpc%ysz(1)
         ig = dm%dcpc%yst(1) + i - 1
-        byx = mh%B_axis_cc(ig)
-        mh%fbcy_by(i, 1, k) = dm%rp(1)    * byx * cos_wp(theta)
-        mh%fbcy_by(i, 2, k) = dm%rp(jmax) * byx * cos_wp(theta)
+        bx1 = mh%B_axis_cc(ig)
+        mh%fbcy_by(i, 1, k) = dm%rp(1)    * bx1 * cos_wp(theta)
+        mh%fbcy_by(i, 2, k) = dm%rp(jmax) * bx1 * cos_wp(theta)
         mh%fbcy_by(i, 3, k) = mh%fbcy_by(i, 1, k)
         mh%fbcy_by(i, 4, k) = mh%fbcy_by(i, 2, k)
       end do
@@ -645,8 +768,8 @@ contains
       theta = real(kk - 1, WP) * dm%h(3)
       do i = 1, dm%dccp%ysz(1)
         ig = dm%dccp%yst(1) + i - 1
-        byx = mh%B_axis_cc(ig)
-        mh%fbcy_bz(i, 1, k) = -byx * sin_wp(theta)
+        bx1 = mh%B_axis_cc(ig)
+        mh%fbcy_bz(i, 1, k) = -bx1 * sin_wp(theta)
         mh%fbcy_bz(i, 2, k) = mh%fbcy_bz(i, 1, k)
         mh%fbcy_bz(i, 3, k) = mh%fbcy_bz(i, 1, k)
         mh%fbcy_bz(i, 4, k) = mh%fbcy_bz(i, 1, k)
@@ -658,9 +781,9 @@ contains
       jj = dm%dcpc%zst(2) + j - 1
       do i = 1, dm%dcpc%zsz(1)
         ig = dm%dcpc%zst(1) + i - 1
-        byx = mh%B_axis_cc(ig)
-        mh%fbcz_by(i, j, 1) = dm%rp(jj) * byx * cos_wp(ZERO)
-        mh%fbcz_by(i, j, 2) = dm%rp(jj) * byx * cos_wp(dm%lzz)
+        bx1 = mh%B_axis_cc(ig)
+        mh%fbcz_by(i, j, 1) = dm%rp(jj) * bx1 * cos_wp(ZERO)
+        mh%fbcz_by(i, j, 2) = dm%rp(jj) * bx1 * cos_wp(dm%lzz)
         mh%fbcz_by(i, j, 3) = mh%fbcz_by(i, j, 1)
         mh%fbcz_by(i, j, 4) = mh%fbcz_by(i, j, 2)
       end do
@@ -668,23 +791,186 @@ contains
     do j = 1, dm%dccp%zsz(2)
       do i = 1, dm%dccp%zsz(1)
         ig = dm%dccp%zst(1) + i - 1
-        byx = mh%B_axis_cc(ig)
-        mh%fbcz_bz(i, j, 1) = -byx * sin_wp(ZERO)
-        mh%fbcz_bz(i, j, 2) = -byx * sin_wp(dm%lzz)
+        bx1 = mh%B_axis_cc(ig)
+        mh%fbcz_bz(i, j, 1) = -bx1 * sin_wp(ZERO)
+        mh%fbcz_bz(i, j, 2) = -bx1 * sin_wp(dm%lzz)
         mh%fbcz_bz(i, j, 3) = mh%fbcz_bz(i, j, 1)
         mh%fbcz_bz(i, j, 4) = mh%fbcz_bz(i, j, 2)
       end do
     end do
 
     return
-  end subroutine set_tanh_x_cylindrical
+  end subroutine set_axis_cylindrical
 
 !==============================================================================
-!> \brief Transverse field strength of the tanh ramp on the axis at x.
+!> \brief Read a 1-D axial array from the ASCII file named by B_axis_file.
 !>
-!> p = (B_inlet, gamma, a, d); gamma = 0 gives the uniform value B_inlet/2
-!> exactly, which is what makes that case a bit-identical control for the
-!> uniform fill.
+!> Two formats, chosen by the number of columns on the first data line:
+!>  - one column: the strength at the axial cell centres, in order; the node
+!>    array is the midpoint average of neighbours with the ends repeated.
+!>  - two columns: 'x B' samples, x strictly increasing and covering [0, lxx];
+!>    both grids are then interpolated linearly.
+!> '#' starts a comment and blank lines are skipped. Rank 0 parses and validates,
+!> then the two arrays are broadcast.
+!==============================================================================
+  subroutine read_axis_b_array(mh, dm, bcc, bpt)
+    use mpi_mod, only : nrank
+    use print_msg_mod
+    use typeconvert_mod, only : int2str
+    use udf_type_mod
+    use MPI
+    implicit none
+    type(t_mhd),    intent(in)  :: mh
+    type(t_domain), intent(in)  :: dm
+    real(WP),       intent(out) :: bcc(:)
+    real(WP),       intent(out) :: bpt(:)
+
+    integer :: iunit, ioerr, mpi_ierr, ios, nrow, ncol, nx, nline, i
+    real(WP) :: xprev, xval, bval
+    real(WP), allocatable :: xv(:), bv(:)
+    character(len = 512) :: line
+    character(len = 32)  :: num1, num2, num3
+
+    nx = size(bcc)
+
+    if(nrank == 0) then
+      open(newunit = iunit, file = trim(mh%B_axis_file), action = 'read', status = 'old', iostat = ioerr)
+      if(ioerr /= 0) call Print_error_msg('Cannot open axial B profile file: '//trim(mh%B_axis_file))
+
+      ! First pass: number of data rows and columns.
+      nrow = 0
+      ncol = 0
+      do
+        read(iunit, '(A)', iostat = ios) line
+        if(ios /= 0) exit
+        line = adjustl(line)
+        if(len_trim(line) == 0) cycle
+        if(line(1:1) == '#') cycle
+        nrow = nrow + 1
+        if(nrow == 1) then
+          read(line, *, iostat = ios) xval, bval
+          if(ios == 0) then
+            ncol = 2
+          else
+            ncol = 1
+          end if
+        end if
+      end do
+      if(nrow < 2) call Print_error_msg( &
+        'Axial B profile file needs at least two data rows: '//trim(mh%B_axis_file))
+
+      rewind(iunit)
+      allocate(xv(nrow), bv(nrow))
+      nline = 0
+      xprev = ZERO
+      do
+        read(iunit, '(A)', iostat = ios) line
+        if(ios /= 0) exit
+        line = adjustl(line)
+        if(len_trim(line) == 0) cycle
+        if(line(1:1) == '#') cycle
+        nline = nline + 1
+        if(ncol == 2) then
+          read(line, *, iostat = ios) xval, bval
+          if(ios /= 0) call Print_error_msg( &
+            'Axial B profile file: row '//trim(int2str(nline))//' is not an "x B" pair: '//trim(line))
+          if(nline > 1 .and. xval <= xprev) then
+            write (num1, '(ES12.4)') xval
+            call Print_error_msg( &
+              'Axial B profile file: x must be strictly increasing, but row '// &
+              trim(int2str(nline))//' has x = '//trim(adjustl(num1))//'.')
+          end if
+          xprev = xval
+          xv(nline) = xval
+          bv(nline) = bval
+        else
+          read(line, *, iostat = ios) bval
+          if(ios /= 0) call Print_error_msg( &
+            'Axial B profile file: row '//trim(int2str(nline))//' is not a number: '//trim(line))
+          bv(nline) = bval
+        end if
+      end do
+      close(iunit)
+
+      if(ncol == 2) then
+        ! The samples must span the whole axis, or part of the field is undefined.
+        if(xv(1) > ZERO .or. xv(nrow) < dm%lxx) then
+          write (num1, '(ES12.4)') xv(1)
+          write (num2, '(ES12.4)') xv(nrow)
+          write (num3, '(ES12.4)') dm%lxx
+          call Print_error_msg( &
+            'Axial B profile file covers x = ['//trim(adjustl(num1))//', '//trim(adjustl(num2))// &
+            '] but the domain is [0, '//trim(adjustl(num3))//']. Extend the samples to the whole axis.')
+        end if
+        do i = 1, nx
+          bcc(i) = interp_axis_profile((real(i - 1, WP) + HALF) * dm%h(1), xv, bv)
+        end do
+        do i = 1, nx + 1
+          bpt(i) = interp_axis_profile(real(i - 1, WP) * dm%h(1), xv, bv)
+        end do
+      else
+        ! One value per axial cell centre; the nodes are the midpoint average.
+        if(nrow /= nx) then
+          write (num1, '(I0)') nrow
+          write (num2, '(I0)') nx
+          call Print_error_msg( &
+            'Axial B profile file holds '//trim(adjustl(num1))//' values but the axial mesh has '// &
+            trim(adjustl(num2))//' cells. Give one value per cell, or switch to "x B" pairs.')
+        end if
+        bcc(1:nx) = bv(1:nx)
+        bpt(1) = bcc(1)
+        bpt(nx + 1) = bcc(nx)
+        do i = 2, nx
+          bpt(i) = HALF * (bcc(i - 1) + bcc(i))
+        end do
+      end if
+      deallocate(xv, bv)
+    end if
+
+    call MPI_BCAST(bcc, nx, MPI_REAL_WP, 0, MPI_COMM_WORLD, mpi_ierr)
+    call MPI_BCAST(bpt, nx + 1, MPI_REAL_WP, 0, MPI_COMM_WORLD, mpi_ierr)
+    return
+  end subroutine read_axis_b_array
+
+!==============================================================================
+!> \brief Piecewise-linear value of a tabulated profile at x.
+!>
+!> The samples are validated to cover [0, lxx], so the clamped ends are only a
+!> guard against a caller that bypasses read_axis_b_array.
+!==============================================================================
+  function interp_axis_profile(x, xv, bv) result(b)
+    implicit none
+    real(WP), intent(in) :: x, xv(:), bv(:)
+    real(WP) :: b, t
+    integer :: lo, hi, mid, n
+
+    n = size(xv)
+    if(x <= xv(1)) then
+      b = bv(1)
+    else if(x >= xv(n)) then
+      b = bv(n)
+    else
+      lo = 1
+      hi = n
+      do while(hi - lo > 1)
+        mid = (lo + hi) / 2
+        if(xv(mid) <= x) then
+          lo = mid
+        else
+          hi = mid
+        end if
+      end do
+      t = (x - xv(lo)) / (xv(hi) - xv(lo))
+      b = bv(lo) + t * (bv(hi) - bv(lo))
+    end if
+    return
+  end function interp_axis_profile
+
+!==============================================================================
+!> \brief Analytic tanh ramp, the built-in producer of the axial array.
+!>
+!> p = (B_inlet, gamma, a, d); gamma = 0 gives B_inlet/2 exactly, which is what
+!> makes that case a bit-identical control for the uniform fill.
 !==============================================================================
   function by_tanh_x(x, p) result(by)
     use math_mod, only : tanh_wp

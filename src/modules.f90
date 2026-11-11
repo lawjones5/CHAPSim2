@@ -1092,19 +1092,28 @@ module udf_type_mod
     real(WP) :: NHartmn
     real(WP) :: B_static(3) ! scaled B.
     ! The imposed field may vary along the duct axis. 'uniform' stamps B_static
-    ! everywhere, which reproduces the historical behaviour exactly. 'tanh_x'
-    ! imposes the streamwise ramp
-    !   B_y(x) = B_tanh(1) * (1 - tanh[B_tanh(2) * (x / B_tanh(3) - B_tanh(4))]) / 2
-    ! with Bx = Bz = 0, i.e. the transverse strength falls from B_tanh(1) far
-    ! upstream to zero far downstream. The strength is sampled once into the two
-    ! 1-D arrays below and every staggered value is copied from them; see
-    ! build_axis_tanh_profile in eq_mhd.f90.
+    ! everywhere, which reproduces the historical behaviour exactly. 'axis' (and
+    ! its legacy spelling 'tanh_x') instead imposes the transverse field
+    ! B = (0, B(x), 0) whose strength B(x) is a 1-D array along the axis: B_1d_cc
+    ! at cell centres, B_1d_pt at nodes. Nothing downstream knows or cares where
+    ! that array came from - the electric potential and the Lorentz force follow
+    ! from it - so a new profile is a new producer of the two arrays, see
+    ! set_axis_b_field / build_axis_b_profile in eq_mhd.f90.
     character(len = 16) :: B_profile = 'uniform'
-    ! B_tanh = (B_inlet, gamma, a, d): inlet strength, sharpness, length scale
-    ! and dimensionless centre of the transition.
+    ! Producer of the axial array when B_profile = 'axis':
+    !   'tanh' analytic ramp, parameters in B_axis_params = (B_inlet, gamma, a, d):
+    !          B(x) = B_inlet * (1 - tanh[gamma (x/a - d)]) / 2
+    !   'file' one 1-D array read from B_axis_file (see read_axis_b_array)
+    !   'array' a caller-supplied array, set by set_axis_b_field
+    character(len = 16) :: B_axis_function = 'tanh'
+    real(WP) :: B_axis_params(4) = 0.0_WP
+    ! ASCII file for B_axis_function = 'file': either one value per line at the
+    ! axial cell centres, or 'x B' pairs interpolated onto the axial grids.
+    character(len = 256) :: B_axis_file = ''
+    ! Legacy 'tanh_x' parameters: B_tanh = B_axis_params = (B_inlet, gamma, a, d).
     real(WP) :: B_tanh(4) = 0.0_WP
-    ! Axial strength of the imposed field, global in x: B_axis_cc(1:nc(1)) at cell
-    ! centres, B_axis_pt(1:nc(1)+1) at nodes. Allocated only for a varying profile.
+    ! The axial strength itself, global in x: B_axis_cc(1:nc(1)) at cell centres,
+    ! B_axis_pt(1:nc(1)+1) at nodes.
     real(WP), allocatable :: B_axis_cc(:)
     real(WP), allocatable :: B_axis_pt(:)
     real(WP), allocatable :: ep(:, :, :) ! electric potential, scalar

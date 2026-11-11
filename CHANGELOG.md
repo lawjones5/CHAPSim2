@@ -141,18 +141,23 @@
 
 ### Added
 
-- Added an optional streamwise (tanh) profile of the imposed magnetic field. The
-  `[mhd]` section accepts `B_profile` (`uniform`, the default and bit-identical to
-  the previous behaviour, or `tanh_x`) with its parameters in
-  `B_tanh = B_inlet, gamma, a, d`. `tanh_x` imposes
-  `B_y(x) = B_inlet * (1 - tanh[gamma (x/a - d)]) / 2` with `Bx = Bz = 0`, and
-  samples that strength once into a 1-D array over the axial index; the staggered
-  field and its face planes are filled from that array, so the value is constant
-  across a cross-section and the field is divergence-free by construction. In
-  cylindrical geometry the same Cartesian field is stored as `(r*Br, Btheta)`
-  with `Br = B_y(x) cos(theta)` and `Btheta = -B_y(x) sin(theta)`. A ramp on a
-  periodic `x` is refused unless the two ends agree (`gamma = 0`), and a warning
-  is printed when the transition width `a/gamma` spans fewer than three cells.
+- Added an optional streamwise profile of the imposed magnetic field, built from a
+  1-D array of field strength along the axis. `B_profile = axis` imposes
+  `B = (0, B(x), 0)` and fills the staggered field and every magnetic-field face
+  plane from an array of `ncx` cell-centre values plus `ncx+1` nodal values, so
+  the field is divergence-free by construction for any profile and only the
+  potential solve, the current and the Lorentz force consume it.
+  `B_axis_function` chooses the producer: `tanh`
+  (`B(x) = B0 (1 - tanh[gamma (x/a - d)]) / 2`, parameters `B0, gamma, a, d` in
+  `B_axis_params`), or `file`, which reads any 1-D array from `B_axis_file` as one
+  value per axial cell or as `x B` samples. The public
+  `set_axis_b_field(mh, dm, bcc, bpt)` takes the arrays directly, so a new profile
+  is one producer rather than a change to the MHD solve. `B_profile = tanh_x`
+  remains as the legacy spelling of the tanh producer. A profile on a periodic
+  `x` is accepted only when `B(0) = B(lxx)`; a non-finite value, a wrong array
+  length or a sample range that misses the domain is rejected with both numbers
+  in the message. In cylindrical geometry the same Cartesian field is stored as
+  `(r*Br, Btheta)` with `Br = B(x) cos(theta)`, `Btheta = -B(x) sin(theta)`.
   `write_visu_mhd` now also writes `bx_imposed`, `by_imposed` and `bz_imposed`,
   so the imposed field can be inspected; it was previously absent from the
   visualisation output.

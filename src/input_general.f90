@@ -1794,14 +1794,47 @@ contains
           case('uniform')
             ! nothing more to read
           case('tanh_x')
+            ! Legacy spelling of B_profile = axis with B_axis_function = tanh.
             call section_get_real_array(section_keys, section_values, section_n, secname(1:slen), 'B_tanh', mhd(1)%B_tanh)
             if(mhd(1)%B_tanh(3) <= ZERO) call Print_error_msg( &
               'B_tanh: the third entry (length scale a) must be positive.')
             if(mhd(1)%B_tanh(2) < ZERO) call Print_error_msg( &
               'B_tanh: the second entry (gamma) must be non-negative.')
+          case('axis')
+            ! Only the producer of the 1-D axial strength array is chosen here; the
+            ! field fill, the potential solve and the Lorentz force are the same for
+            ! every producer. A new analytic profile is one more value here plus one
+            ! case in build_axis_b_profile.
+            mhd(1)%B_axis_function = 'tanh'
+            section_idx = section_find_key(section_keys, section_n, 'B_axis_function')
+            if(section_idx > 0) then
+              call extract_input_value(section_values(section_idx), varname)
+              mhd(1)%B_axis_function = trim(lowercase(adjustl(varname)))
+            end if
+            select case(trim(mhd(1)%B_axis_function))
+            case('tanh')
+              ! B(x) = p(1) (1 - tanh[p(2) (x/p(3) - p(4))]) / 2
+              call section_get_real_array(section_keys, section_values, section_n, secname(1:slen), &
+                'B_axis_params', mhd(1)%B_axis_params(1:4))
+              if(mhd(1)%B_axis_params(3) <= ZERO) call Print_error_msg( &
+                'B_axis_params: for tanh the third entry (length scale a) must be positive.')
+              if(mhd(1)%B_axis_params(2) < ZERO) call Print_error_msg( &
+                'B_axis_params: for tanh the second entry (gamma) must be non-negative.')
+            case('file')
+              ! A 1-D array in a small ASCII file: one value per axial cell, or x B pairs.
+              section_idx = section_find_key(section_keys, section_n, 'B_axis_file')
+              if(section_idx == 0) call Print_error_msg( &
+                'B_axis_function = file requires key B_axis_file in section '//trim(secname(1:slen)))
+              call extract_input_value(section_values(section_idx), varname)
+              mhd(1)%B_axis_file = trim(adjustl(varname))
+              if(len_trim(mhd(1)%B_axis_file) == 0) call Print_error_msg('B_axis_file is empty.')
+            case default
+              call Print_error_msg('Invalid B_axis_function '''//trim(mhd(1)%B_axis_function)// &
+                '''. Supported values: tanh, file.')
+            end select
           case default
             call Print_error_msg('Invalid B_profile '''//trim(mhd(1)%B_profile)// &
-              '''. Supported values: uniform, tanh_x.')
+              '''. Supported values: uniform, axis, tanh_x.')
           end select
           !------------------------------------------------------------------------------
           ! Electrical boundary condition for the electric potential. Optional; when a
@@ -1824,6 +1857,9 @@ contains
             mhd(i)%ebcz_nominal(:) = mhd(1)%ebcz_nominal(:)
             mhd(i)%B_profile     = mhd(1)%B_profile
             mhd(i)%B_tanh(:)     = mhd(1)%B_tanh(:)
+            mhd(i)%B_axis_function = mhd(1)%B_axis_function
+            mhd(i)%B_axis_params(:) = mhd(1)%B_axis_params(:)
+            mhd(i)%B_axis_file     = mhd(1)%B_axis_file
           end do
         end if
         if(domain(1)%is_mhd .and. nrank == 0) then
@@ -1839,6 +1875,13 @@ contains
               write (*, wrtfmt2s) 'Magnetic field profile :', trim(mhd(i)%B_profile)
               if(trim(mhd(i)%B_profile) == 'tanh_x') &
                 write (*, '(2X, A56, 4F15.8)') 'B_tanh (B_inlet, gamma, a, d):', mhd(i)%B_tanh(1:4)
+              if(trim(mhd(i)%B_profile) == 'axis') then
+                write (*, wrtfmt2s) 'Axial profile function :', trim(mhd(i)%B_axis_function)
+                if(trim(mhd(i)%B_axis_function) == 'tanh') &
+                  write (*, '(2X, A56, 4F15.8)') 'B_axis_params (B0, gamma, a, d):', mhd(i)%B_axis_params(1:4)
+                if(trim(mhd(i)%B_axis_function) == 'file') &
+                  write (*, wrtfmt2s) 'Axial profile file     :', trim(mhd(i)%B_axis_file)
+              end if
             end if
           end do
         else if(nrank == 0) then

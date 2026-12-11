@@ -1217,6 +1217,10 @@ module udf_type_mod
     real(WP) :: NStuart
     real(WP) :: NHartmn
     real(WP) :: B_static(3) ! scaled B.
+    character(len=16)  :: B_profile = 'uniform'
+    character(len=256) :: B_file = ''
+    real(WP) :: B_curl_tol = 1.0e-3_WP
+    real(WP) :: B_closure_tol = -1.0_WP ! absent: no periodic seam check
     real(WP), allocatable :: ep(:, :, :) ! electric potential, scalar
     real(WP), allocatable :: jx(:, :, :) ! current density in x
     real(WP), allocatable :: jy(:, :, :) ! current density in y

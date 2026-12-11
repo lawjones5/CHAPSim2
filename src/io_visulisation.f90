@@ -871,6 +871,10 @@ contains
     call write_visu_field_bin_and_xdmf(dm, mh%jy, 'jy_current', visuname, iter, Y_DIRECTION, opt_ibc=mh%ibcy_jy)
     call write_visu_field_bin_and_xdmf(dm, mh%jz, 'jz_current', visuname, iter, Z_DIRECTION, opt_ibc=mh%ibcz_jz)
 
+    call write_visu_field_bin_and_xdmf(dm, mh%bx, 'bx_imposed', visuname, iter, X_DIRECTION, opt_ibc=mh%ibcx_bx)
+    call write_visu_field_bin_and_xdmf(dm, mh%by, 'by_imposed', visuname, iter, Y_DIRECTION, opt_ibc=mh%ibcy_by)
+    call write_visu_field_bin_and_xdmf(dm, mh%bz, 'bz_imposed', visuname, iter, Z_DIRECTION, opt_ibc=mh%ibcz_bz)
+
     call write_visu_field_bin_and_xdmf(dm, fl%lrfx, 'fx_Lorentz', visuname, iter, X_DIRECTION, opt_ibc=dm%ibcx_qx)
     call write_visu_field_bin_and_xdmf(dm, fl%lrfy, 'fy_Lorentz', visuname, iter, Y_DIRECTION, opt_ibc=dm%ibcy_qy)
     call write_visu_field_bin_and_xdmf(dm, fl%lrfz, 'fz_Lorentz', visuname, iter, Z_DIRECTION, opt_ibc=dm%ibcz_qz)

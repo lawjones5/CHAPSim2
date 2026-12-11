@@ -1449,6 +1449,7 @@ contains
   !> rules, updates domain/flow/thermal/MHD descriptors, and broadcasts the
   !> interpreted configuration to all MPI ranks.
   subroutine Read_input_parameters
+    use, intrinsic :: ieee_arithmetic, only : ieee_is_finite
     use boundary_conditions_mod
     use code_performance_mod
     use EvenOdd_mod
@@ -2219,8 +2220,35 @@ contains
           call section_get_real_array(section_keys, section_values, section_n, secname(1:slen), 'B_static', mhd(1)%B_static(1:3))
           if( (     mhd(1)%is_NStuart  .and.       mhd(1)%is_NHartmn) .or. &
             ( (.not.mhd(1)%is_NStuart) .and. (.not.mhd(1)%is_NHartmn)) ) &
-          call Print_error_msg('Please provide either Stuart Number or Hartmann Number')
-          mhd(1)%iterfrom = flow(1)%iterfrom
+           call Print_error_msg('Please provide either Stuart Number or Hartmann Number')
+           mhd(1)%B_profile = 'uniform'
+           section_idx = section_find_key(section_keys, section_n, 'B_profile')
+           if(section_idx > 0) then
+             select case(trim(lowercase(adjustl(section_values(section_idx)))))
+             case('uniform')
+             case('file')
+               mhd(1)%B_profile = 'file'
+               section_idx = section_find_key(section_keys, section_n, 'B_file')
+               if(section_idx > 0) mhd(1)%B_file = adjustl(section_values(section_idx))
+               if(len_trim(mhd(1)%B_file) == 0) call Print_error_msg('B_profile = file requires a non-empty B_file.')
+               if(section_find_key(section_keys, section_n, 'B_curl_tol') > 0) then
+                 call section_get_real(section_keys, section_values, section_n, '[mhd]', 'B_curl_tol', mhd(1)%B_curl_tol)
+                 rtmp = mhd(1)%B_curl_tol
+                 if(.not. ieee_is_finite(rtmp)) call Print_error_msg('B_curl_tol must be finite.')
+                 if(rtmp < -ONE .or. (rtmp > -ONE .and. rtmp < ZERO)) &
+                   call Print_error_msg('B_curl_tol must be non-negative or -1 to disable the curl/divergence check.')
+               end if
+               if(section_find_key(section_keys, section_n, 'B_closure_tol') > 0) then
+                 call section_get_real(section_keys, section_values, section_n, '[mhd]', 'B_closure_tol', &
+                                       mhd(1)%B_closure_tol)
+                 if(.not. ieee_is_finite(mhd(1)%B_closure_tol)) call Print_error_msg('B_closure_tol must be finite.')
+                 if(mhd(1)%B_closure_tol < ZERO) call Print_error_msg('B_closure_tol must be non-negative.')
+               end if
+             case default
+               call Print_error_msg('Unsupported B_profile in [mhd]; use uniform or file.')
+             end select
+           end if
+           mhd(1)%iterfrom = flow(1)%iterfrom
           !------------------------------------------------------------------------------
           ! Electrical boundary condition for the electric potential. Optional; when a
           ! key is absent the side keeps EBC_INHERIT and initialise_mhd copies the
@@ -2239,7 +2267,11 @@ contains
           do i = 2, nxdomain
             mhd(i)%ebcx_nominal(:) = mhd(1)%ebcx_nominal(:)
             mhd(i)%ebcy_nominal(:) = mhd(1)%ebcy_nominal(:)
-            mhd(i)%ebcz_nominal(:) = mhd(1)%ebcz_nominal(:)
+             mhd(i)%ebcz_nominal(:) = mhd(1)%ebcz_nominal(:)
+             mhd(i)%B_profile = mhd(1)%B_profile
+             mhd(i)%B_file = mhd(1)%B_file
+             mhd(i)%B_curl_tol = mhd(1)%B_curl_tol
+             mhd(i)%B_closure_tol = mhd(1)%B_closure_tol
           end do
         end if
         if(domain(1)%is_mhd .and. nrank == 0) then
@@ -2250,7 +2282,14 @@ contains
             write (*, wrtfmt1r) 'given Stuart Number :', mhd(i)%NStuart
             if(mhd(1)%is_NHartmn) &
             write (*, wrtfmt1r) 'given Hartmann Number :', mhd(i)%NHartmn
-            write (*, wrtfmt3r) 'Static Magnetic field :', mhd(i)%B_static(1:3)
+            if(mhd(i)%B_profile == 'uniform') then
+              write (*, wrtfmt3r) 'Static Magnetic field :', mhd(i)%B_static(1:3)
+            else
+              write (*, wrtfmt2s) 'B_profile :', trim(mhd(i)%B_profile)
+              write (*, '(2X,A,A)') 'B_file : ', trim(mhd(i)%B_file)
+              write (*, wrtfmt1r) 'B_curl_tol (-1 disables curl/divergence) :', mhd(i)%B_curl_tol
+              if(mhd(i)%B_closure_tol >= ZERO) write (*, wrtfmt1r) 'B_closure_tol :', mhd(i)%B_closure_tol
+            end if
           end do
         else if(nrank == 0) then
          call Print_note_msg(' MHD is not considered. ')

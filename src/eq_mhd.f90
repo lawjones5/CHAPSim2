@@ -9,6 +9,9 @@ module mhd_mod
   private :: initialise_static_magnetic_field
   private :: resolve_electrical_bc
   private :: build_current_ibc
+  private :: read_bfield_file, check_bfield_file, check_bfield_gradient_parallel, set_file_static_magnetic_field, cart_to_cyl_b
+  private :: bfield_derivative_stencil, check_bfield_seam, bfield_face_bracket, bfield_wrap
+  private :: abort_bfield_load
   public  :: initialise_mhd
   public  :: compute_Lorentz_force
   public  :: check_current_conservation
@@ -286,7 +289,6 @@ contains
 
 !==============================================================================
   subroutine initialise_static_magnetic_field(mh, dm)
-    use math_mod
     use udf_type_mod
     implicit none
     type(t_mhd),    intent(inout) :: mh
@@ -295,6 +297,11 @@ contains
     integer :: i, j, k, kk, jj, jmax
     real(WP) :: theta, br, btheta
     real(WP) :: br_l, br_r, btheta_l, btheta_r
+
+    if(mh%B_profile == 'file') then
+      call set_file_static_magnetic_field(mh, dm)
+      return
+    end if
 
     mh%bx = mh%B_static(1)
     mh%fbcx_bx(:, :, :) = mh%B_static(1)
@@ -331,7 +338,7 @@ contains
     do k = 1, dm%dcpc%xsz(3)
       kk = dm%dcpc%xst(3) + k - 1
       theta = (real(kk - 1, WP) + HALF) * dm%h(3)
-      br = mh%B_static(2) * cos_wp(theta) + mh%B_static(3) * sin_wp(theta)
+      call cart_to_cyl_b(mh%B_static(2), mh%B_static(3), theta, br, btheta)
       do j = 1, dm%dcpc%xsz(2)
         jj = dm%dcpc%xst(2) + j - 1
         mh%by(:, j, k) = dm%rp(jj) * br
@@ -341,14 +348,14 @@ contains
     do k = 1, dm%dccp%xsz(3)
       kk = dm%dccp%xst(3) + k - 1
       theta = real(kk - 1, WP) * dm%h(3)
-      btheta = - mh%B_static(2) * sin_wp(theta) + mh%B_static(3) * cos_wp(theta)
+      call cart_to_cyl_b(mh%B_static(2), mh%B_static(3), theta, br, btheta)
       mh%bz(:, :, k) = btheta
     end do
 
     do k = 1, dm%dcpc%xsz(3)
       kk = dm%dcpc%xst(3) + k - 1
       theta = (real(kk - 1, WP) + HALF) * dm%h(3)
-      br = mh%B_static(2) * cos_wp(theta) + mh%B_static(3) * sin_wp(theta)
+      call cart_to_cyl_b(mh%B_static(2), mh%B_static(3), theta, br, btheta)
       do j = 1, dm%dcpc%xsz(2)
         jj = dm%dcpc%xst(2) + j - 1
         mh%fbcx_by(:, j, k) = dm%rp(jj) * br
@@ -358,7 +365,7 @@ contains
     do k = 1, dm%dccp%xsz(3)
       kk = dm%dccp%xst(3) + k - 1
       theta = real(kk - 1, WP) * dm%h(3)
-      btheta = - mh%B_static(2) * sin_wp(theta) + mh%B_static(3) * cos_wp(theta)
+      call cart_to_cyl_b(mh%B_static(2), mh%B_static(3), theta, br, btheta)
       mh%fbcx_bz(:, :, k) = btheta
     end do
 
@@ -366,7 +373,7 @@ contains
     do k = 1, dm%dcpc%ysz(3)
       kk = dm%dcpc%yst(3) + k - 1
       theta = (real(kk - 1, WP) + HALF) * dm%h(3)
-      br = mh%B_static(2) * cos_wp(theta) + mh%B_static(3) * sin_wp(theta)
+      call cart_to_cyl_b(mh%B_static(2), mh%B_static(3), theta, br, btheta)
       do i = 1, dm%dcpc%ysz(1)
         mh%fbcy_by(i, 1, k) = dm%rp(1) * br
         mh%fbcy_by(i, 2, k) = dm%rp(jmax) * br
@@ -383,16 +390,14 @@ contains
     do k = 1, dm%dccp%ysz(3)
       kk = dm%dccp%yst(3) + k - 1
       theta = real(kk - 1, WP) * dm%h(3)
-      btheta = - mh%B_static(2) * sin_wp(theta) + mh%B_static(3) * cos_wp(theta)
+      call cart_to_cyl_b(mh%B_static(2), mh%B_static(3), theta, br, btheta)
       mh%fbcy_bz(:, :, k) = btheta
     end do
 
     theta = ZERO
-    br_l = mh%B_static(2) * cos_wp(theta) + mh%B_static(3) * sin_wp(theta)
-    btheta_l = - mh%B_static(2) * sin_wp(theta) + mh%B_static(3) * cos_wp(theta)
+    call cart_to_cyl_b(mh%B_static(2), mh%B_static(3), theta, br_l, btheta_l)
     theta = dm%lzz
-    br_r = mh%B_static(2) * cos_wp(theta) + mh%B_static(3) * sin_wp(theta)
-    btheta_r = - mh%B_static(2) * sin_wp(theta) + mh%B_static(3) * cos_wp(theta)
+    call cart_to_cyl_b(mh%B_static(2), mh%B_static(3), theta, br_r, btheta_r)
     do j = 1, dm%dcpc%zsz(2)
       jj = dm%dcpc%zst(2) + j - 1
       mh%fbcz_by(:, j, 1) = dm%rp(jj) * br_l
@@ -407,6 +412,732 @@ contains
 
     return
   end subroutine
+
+!------------------------------------------------------------------------------
+!   Rotate a Cartesian field in the (y, z) plane onto the cylindrical basis at
+!   azimuth theta. With y = r cos(theta), z = r sin(theta) the unit vectors are
+!   e_r = (cos, sin) and e_theta = (-sin, cos), giving
+!     Br     =  By cos(theta) + Bz sin(theta)
+!     Btheta = -By sin(theta) + Bz cos(theta)
+!   This is a pure rotation, so it preserves |B| and the caller's storage
+!   scaling (by = r*Br). The (x, r, theta) ordering is right handed, which is
+!   the convention cross_production_mhd and build_cylindrical_to_cart assume.
+!------------------------------------------------------------------------------
+  subroutine cart_to_cyl_b(by_cart, bz_cart, theta, br, btheta)
+    use math_mod, only : cos_wp, sin_wp
+    real(WP), intent(in) :: by_cart, bz_cart, theta
+    real(WP), intent(out) :: br, btheta
+
+    br = by_cart * cos_wp(theta) + bz_cart * sin_wp(theta)
+    btheta = -by_cart * sin_wp(theta) + bz_cart * cos_wp(theta)
+  end subroutine cart_to_cyl_b
+
+  subroutine abort_bfield_load(message)
+    use, intrinsic :: iso_fortran_env, only : error_unit, output_unit
+    use mpi, only : MPI_ABORT, MPI_COMM_WORLD
+    character(*), intent(in) :: message
+    integer :: ierr
+
+    ! Rank 0 is the only reader; the other ranks may already be blocked in
+    ! MPI_BCAST, so this must terminate the whole communicator, not return.
+    flush(output_unit)
+    write(error_unit, '(A)') '>> !ERROR! << '//message
+    flush(error_unit)
+    call MPI_ABORT(MPI_COMM_WORLD, 1, ierr)
+  end subroutine abort_bfield_load
+
+!------------------------------------------------------------------------------
+!   Read a B_file on rank 0 into b(nx,ny,nz,3). Two encodings are accepted,
+!   auto-detected from the 8-byte magic CHAPBF01:
+!
+!   ASCII (default): one record per cell, i,j,k,Bx,By,Bz, 1-based indices,
+!   comma- or whitespace-separated. Every cell must appear exactly once.
+!
+!   Binary: a 28-byte header (magic, version, nx, ny, nz, bytes/value) then Bx,
+!   By and Bz as contiguous real(WP) blocks, i fastest, indices implied.
+!
+!   ASCII is tokenised from large stream chunks instead of one formatted read
+!   per cell record; the strict per-record validation and messages are unchanged.
+!   Binary is three contiguous stream reads. Values are Cartesian in B_static
+!   units; the cylindrical rotation is applied later.
+!------------------------------------------------------------------------------
+  subroutine read_bfield_file(path, b)
+    use, intrinsic :: iso_fortran_env, only : int64, iostat_end
+    use, intrinsic :: ieee_arithmetic, only : ieee_is_finite
+    character(*), intent(in) :: path
+    real(WP), intent(out) :: b(:, :, :, :)
+    character(*), parameter :: whitespace = ' '//achar(9)//achar(11)//achar(12)//achar(13)
+    character(8), parameter :: bfile_magic = 'CHAPBF01'
+    character(8) :: magic
+    ! 4 MB buffer: enough to amortise the stream reads without holding the whole
+    ! file (an ASCII file is roughly 30 bytes per cell).
+    character(4194304) :: buffer
+    character(128) :: token, msg
+    integer :: unit, stat, buf_pos, buf_len, record, token_record, irec, last_cell_record
+    integer :: i, j, k, nc(3), version, hnx, hny, hnz, bytes_per_value
+    integer(int64) :: expected, found, file_size, bytes_consumed
+    logical, allocatable :: seen(:, :, :)
+    logical :: comment
+    real(WP) :: bx, by, bz
+
+    nc = [size(b, 1), size(b, 2), size(b, 3)]
+    open(newunit=unit, file=path, status='old', access='stream', form='unformatted', &
+         action='read', iostat=stat)
+    if(stat /= 0) call abort_bfield_load('Cannot open B_file: '//path)
+    inquire(file=path, size=file_size)
+    read(unit, iostat=stat) magic
+    if(stat == 0 .and. magic == bfile_magic) then
+      call read_binary()
+    else
+      rewind(unit)
+      call read_ascii()
+    end if
+    close(unit)
+
+  contains
+
+    subroutine read_ascii()
+      allocate(seen(nc(1), nc(2), nc(3)))
+      seen = .false.
+      buf_pos = 1
+      buf_len = 0
+      bytes_consumed = 0_int64
+      record = 1
+      comment = .false.
+      expected = size(b, kind=int64)/3_int64
+      found = 0_int64
+      last_cell_record = -1
+      do
+        call next_token()
+        if(len_trim(token) == 0) exit
+        ! Each cell is one record; a record boundary is required between cells.
+        if(token_record == last_cell_record) &
+          call abort_bfield_load('B_file record must hold exactly 6 fields: '//path)
+        irec = token_record
+        last_cell_record = irec
+        call parse_current_integer(i, 'cell index')
+        call next_integer(irec, j, 'cell index')
+        call next_integer(irec, k, 'cell index')
+        call next_real(irec, bx, 'Bx value')
+        call next_real(irec, by, 'By value')
+        call next_real(irec, bz, 'Bz value')
+        if(i < 1 .or. i > nc(1) .or. j < 1 .or. j > nc(2) .or. k < 1 .or. k > nc(3)) then
+          write(msg, '(A,3(1X,I0),A,3(1X,I0))') 'B_file cell index out of range', i, j, k, &
+            ' for mesh', nc(1), nc(2), nc(3)
+          call abort_bfield_load(trim(msg)//': '//path)
+        end if
+        if(seen(i, j, k)) then
+          write(msg, '(A,3(1X,I0))') 'B_file duplicate cell index', i, j, k
+          call abort_bfield_load(trim(msg)//': '//path)
+        end if
+        seen(i, j, k) = .true.
+        b(i, j, k, 1) = bx
+        b(i, j, k, 2) = by
+        b(i, j, k, 3) = bz
+        found = found + 1_int64
+      end do
+      if(found /= expected) then
+        write(msg, '(A,I0,A,I0)') 'B_file cell count: expected ', expected, ', found ', found
+        call abort_bfield_load(trim(msg)//': '//path)
+      end if
+      deallocate(seen)
+    end subroutine read_ascii
+
+    subroutine read_binary()
+      integer :: d
+      integer(int64) :: ncell
+
+      read(unit, iostat=stat) version, hnx, hny, hnz, bytes_per_value
+      if(stat /= 0) call abort_bfield_load('Invalid B_file binary header: '//path)
+      if(version /= 1 .or. hnx /= nc(1) .or. hny /= nc(2) .or. hnz /= nc(3) .or. &
+         bytes_per_value /= int(storage_size(1.0_WP)/8)) &
+        call abort_bfield_load('Invalid B_file binary header: '//path)
+      ncell = int(nc(1), int64)*nc(2)*nc(3)
+      if(file_size /= 28_int64 + 3_int64*ncell*int(bytes_per_value, int64)) then
+        write(msg, '(A,I0,A,I0)') 'B_file binary size: expected ', &
+          28_int64 + 3_int64*ncell*int(bytes_per_value, int64), ', found ', file_size
+        call abort_bfield_load(trim(msg)//': '//path)
+      end if
+      do d = 1, 3
+        read(unit, iostat=stat) b(:, :, :, d)
+        if(stat /= 0) call abort_bfield_load('B_file binary data truncated: '//path)
+      end do
+      do d = 1, 3
+        do k = 1, nc(3)
+          do j = 1, nc(2)
+            do i = 1, nc(1)
+              if(.not. ieee_is_finite(b(i, j, k, d))) then
+                write(msg, '(A,3(1X,I0),A,I0)') 'Non-finite B_file binary value at', i, j, k, &
+                  ' component ', d
+                call abort_bfield_load(trim(msg)//': '//path)
+              end if
+            end do
+          end do
+        end do
+      end do
+    end subroutine read_binary
+
+    subroutine parse_current_integer(value, label)
+      integer, intent(out) :: value
+      character(*), intent(in) :: label
+
+      if(scan(token, '*/;') /= 0) call abort_bfield_load('Invalid B_file '//label//': '//trim(token))
+      read(token, *, iostat=stat) value
+      if(stat /= 0) call abort_bfield_load('Invalid B_file '//label//': '//trim(token))
+    end subroutine parse_current_integer
+
+    subroutine next_integer(irec, value, label)
+      integer, intent(in) :: irec
+      integer, intent(out) :: value
+      character(*), intent(in) :: label
+
+      call next_token()
+      if(len_trim(token) == 0) call abort_bfield_load('Incomplete B_file record: expected 6 fields')
+      if(token_record /= irec) call abort_bfield_load('B_file record must hold exactly 6 fields')
+      call parse_current_integer(value, label)
+    end subroutine next_integer
+
+    subroutine next_real(irec, value, label)
+      integer, intent(in) :: irec
+      real(WP), intent(out) :: value
+      character(*), intent(in) :: label
+
+      call next_token()
+      if(len_trim(token) == 0) call abort_bfield_load('Incomplete B_file record: expected 6 fields')
+      if(token_record /= irec) call abort_bfield_load('B_file record must hold exactly 6 fields')
+      if(scan(token, '*/;') /= 0) call abort_bfield_load('Invalid B_file '//label//': '//trim(token))
+      read(token, *, iostat=stat) value
+      if(stat /= 0) call abort_bfield_load('Invalid B_file '//label//': '//trim(token))
+      if(.not. ieee_is_finite(value)) call abort_bfield_load('Non-finite B_file '//label//': '//trim(token))
+    end subroutine next_real
+
+    logical function refill() result(ok)
+      integer :: io
+      integer(int64) :: remaining
+
+      remaining = file_size - bytes_consumed
+      if(remaining <= 0_int64) then
+        buf_len = 0
+        buf_pos = 1
+        ok = .false.
+        return
+      end if
+      buf_len = int(min(int(len(buffer), int64), remaining))
+      read(unit, iostat=io) buffer(:buf_len)
+      if(io /= 0 .and. io /= iostat_end) call abort_bfield_load('Error reading B_file: '//path)
+      bytes_consumed = bytes_consumed + int(buf_len, int64)
+      buf_pos = 1
+      ok = buf_len > 0
+    end function refill
+
+    subroutine next_token()
+      integer :: length
+      character :: ch
+
+      token = ''
+      token_record = 0
+      length = 0
+      do
+        if(buf_pos > buf_len) then
+          if(.not. refill()) return
+        end if
+        ch = buffer(buf_pos:buf_pos)
+        buf_pos = buf_pos + 1
+        if(ch == achar(10)) then
+          ! LF ends a record and a comment; CR is ordinary whitespace.
+          record = record + 1
+          comment = .false.
+          if(length > 0) return
+          cycle
+        end if
+        if(comment) cycle
+        if(ch == '#') then
+          comment = .true.
+          if(length > 0) return
+          cycle
+        end if
+        if(index(whitespace, ch) /= 0 .or. ch == ',') then
+          if(length > 0) return
+        else
+          length = length + 1
+          if(length > len(token)) call abort_bfield_load('B_file token exceeds maximum length: '//path)
+          token(length:length) = ch
+          token_record = record
+        end if
+      end do
+    end subroutine next_token
+  end subroutine read_bfield_file
+
+  ! Map any integer onto the 1..n periodic index range.
+  pure integer function bfield_wrap(i, n) result(j)
+    integer, intent(in) :: i, n
+    j = 1 + modulo(i - 1, n)
+  end function bfield_wrap
+
+!------------------------------------------------------------------------------
+!   Build a first-derivative stencil at every point of a (possibly stretched,
+!   possibly periodic) 1-D grid. idx(:,i) are the sampled neighbours and
+!   weights(:,i) act on differences ( b(idx) - b(i) ), so a constant field
+!   gives an exact zero derivative to round-off.
+!     - uniformly periodic grid with n >= 5: 4th-order centred (1,-8,0,8,-1),
+!     - other periodic grids: non-uniform 3-point centred differences,
+!     - non-periodic grids: 3-point quadratic (2-point when n = 2), one-sided
+!       near the ends.
+!------------------------------------------------------------------------------
+  subroutine bfield_derivative_stencil(centres, period, periodic, idx, weights)
+    real(WP), intent(in) :: centres(:), period
+    logical, intent(in) :: periodic
+    integer, intent(out) :: idx(:, :)
+    real(WP), intent(out) :: weights(:, :)
+    real(WP) :: x(3), h, left, right
+    integer :: n, i, lo, hi
+    logical :: uniform_periodic
+
+    n = size(centres)
+    h = period / real(n, WP)
+    ! Use the 5-point formula only when the grid is genuinely uniformly
+    ! periodic (equal interior spacing and a full period across the wrap);
+    ! otherwise the constant coefficients would misplace the seam.
+    uniform_periodic = .false.
+    if(periodic .and. n >= 5) then
+      uniform_periodic = max(maxval(abs(centres(2:)-centres(:n-1)-h)), &
+                             abs(centres(1)+period-centres(n)-h)) <= 64*epsilon(h)*period
+    end if
+    weights = ZERO
+    do i = 1, n
+      idx(:, i) = i
+      if(n == 1) cycle   ! no derivative on a degenerate direction
+      if(periodic) then
+        lo = bfield_wrap(i-1, n)
+        hi = bfield_wrap(i+1, n)
+        left = centres(i) - centres(lo)
+        right = centres(hi) - centres(i)
+        if(lo > i) left = left + period
+        if(hi < i) right = right + period
+        if(uniform_periodic) then
+          idx(:, i) = [bfield_wrap(i-2, n), lo, i, hi, bfield_wrap(i+2, n)]
+          weights(:, i) = [ONE, -8*ONE, ZERO, 8*ONE, -ONE] / (12*h)
+        else
+          idx(1:3, i) = [lo, i, hi]
+          weights(1, i) = -right / (left*(left+right))
+          weights(3, i) = left / (right*(left+right))
+        end if
+      else if(n == 2) then
+        idx(1:2, i) = [1, 2]
+        weights(1:2, i) = [-ONE, ONE] / (centres(2)-centres(1))
+      else
+        ! Non-periodic: slide a 3-point quadratic window so the stencil stays
+        ! inside the axis; near an end it becomes one-sided but stays exact for
+        ! quadratics. Offsets are relative to centres(i).
+        lo = max(1, min(i-1, n-2))
+        idx(1:3, i) = [lo, lo+1, lo+2]
+        x = centres(lo:lo+2) - centres(i)
+        weights(1, i) = -(x(2)+x(3)) / ((x(1)-x(2))*(x(1)-x(3)))
+        weights(2, i) = -(x(1)+x(3)) / ((x(2)-x(1))*(x(2)-x(3)))
+        weights(3, i) = -(x(1)+x(2)) / ((x(3)-x(1))*(x(3)-x(2)))
+      end if
+    end do
+  end subroutine bfield_derivative_stencil
+
+!------------------------------------------------------------------------------
+!   Periodic-endpoint closure check. The last cell and the first cell sit one
+!   half-step either side of the same periodic face, so comparing the two cell
+!   values directly measures the cell-centre gradient, not the seam. Instead
+!   extrapolate each side onto that face with a one-sided rule whose weights
+!   sum to one and compare the two face estimates: a seam-continuous field
+!   gives zero.
+!------------------------------------------------------------------------------
+  subroutine check_bfield_seam(b, scale, tol, axis, label)
+    real(WP), intent(in) :: b(:, :, :, :), scale, tol
+    integer, intent(in) :: axis
+    character(*), intent(in) :: label
+    real(WP) :: weights(4), seam, jump
+    integer :: nc(3), p(3), lo(3), hi(3), i, j, k, d, s, n, ns
+
+    nc = [size(b, 1), size(b, 2), size(b, 3)]
+    n = nc(axis)
+    nc(axis) = 1
+    ! The end cells are at +/- half a step from the same periodic face. Compare
+    ! independent one-sided estimates there, not the two different cell values.
+    ! One-sided face-extrapolation coefficients, highest order first: 4-point,
+    ! then 2-point, then plain copy. Their sums are one, so the comparison is
+    ! between two estimates of the same face value.
+    ns = 1
+    weights(1) = ONE
+    if(n >= 4) then
+      ns = 4
+      weights = [35*ONE, -35*ONE, 21*ONE, -5*ONE] / 16
+    else if(n >= 2) then
+      ns = 2
+      weights(1:2) = [3*HALF, -HALF]
+    end if
+    seam = ZERO
+    do d = 1, 3
+      do k = 1, nc(3)
+        do j = 1, nc(2)
+          do i = 1, nc(1)
+            p = [i, j, k]
+            lo = p; hi = p
+            jump = ZERO
+            do s = 1, ns
+              lo(axis) = s
+              hi(axis) = n+1-s
+              jump = jump + weights(s) * (b(lo(1), lo(2), lo(3), d)/scale - b(hi(1), hi(2), hi(3), d)/scale)
+            end do
+            seam = max(seam, abs(jump))
+          end do
+        end do
+      end do
+    end do
+    write(*, '(2X,A,2(1X,ES14.6))') 'B_file normalized periodic '//label//' seam, tolerance:', seam, tol
+    if(seam > tol) call abort_bfield_load('B_file periodic seam exceeds B_closure_tol in '//label//'.')
+  end subroutine check_bfield_seam
+
+!------------------------------------------------------------------------------
+!   Rank-0 periodic-endpoint closure check of the raw file samples. The
+!   divergence/curl check runs separately, in parallel, after the broadcast
+!   (check_bfield_gradient_parallel).
+!------------------------------------------------------------------------------
+  subroutine check_bfield_file(b, mh, dm)
+    use udf_type_mod, only : t_mhd, t_domain
+    real(WP), intent(in) :: b(:, :, :, :)
+    type(t_mhd), intent(in) :: mh
+    type(t_domain), intent(in) :: dm
+    real(WP) :: scale
+    logical :: cylindrical
+
+    if(mh%B_closure_tol < ZERO) return
+    cylindrical = dm%icoordinate == ICYLINDRICAL
+    scale = maxval(abs(b))
+    if(scale <= ZERO) scale = ONE
+    if(dm%is_periodic(1)) call check_bfield_seam(b, scale, mh%B_closure_tol, 1, 'x')
+    if(cylindrical .and. dm%is_periodic(3)) call check_bfield_seam(b, scale, mh%B_closure_tol, 3, 'theta')
+  end subroutine check_bfield_file
+
+!------------------------------------------------------------------------------
+!   Parallel discrete divergence/curl of the raw file samples. Every rank holds
+!   the broadcast copy of b, so the k-planes are split across ranks; the only
+!   communication is two MPI_MAX reductions, one for the normalisation scale
+!   and one for the residuals. The per-cell arithmetic is the same stencil as
+!   the former serial check, so the reported numbers are unchanged and only the
+!   work is distributed (O(N/nproc) per rank instead of O(N) on rank 0).
+!------------------------------------------------------------------------------
+  subroutine check_bfield_gradient_parallel(b, mh, dm)
+    use mpi, only : MPI_ALLREDUCE, MPI_MAX, MPI_COMM_WORLD
+    use mpi_mod, only : nrank, nproc
+    use precision_mod, only : MPI_REAL_WP
+    use math_mod, only : cos_wp, sin_wp
+    use udf_type_mod, only : t_mhd, t_domain
+    real(WP), intent(in) :: b(:, :, :, :)
+    type(t_mhd), intent(in) :: mh
+    type(t_domain), intent(in) :: dm
+    real(WP), allocatable :: weights(:, :, :), centres(:, :)
+    integer, allocatable :: idx(:, :, :)
+    real(WP) :: length(3), scale, lmin, grad(3, 3), p, c, s, value, theta
+    real(WP) :: res(2), res_global(2)
+    integer :: i, j, k, d, q, nx, ny, nz, n, k_lo, k_hi, ierror
+    logical :: cylindrical
+
+    if(mh%B_curl_tol < ZERO) then
+      if(nrank == 0) write(*, '(2X,A)') 'B_file discrete curl/divergence check disabled (B_curl_tol = -1).'
+      return
+    end if
+    nx = dm%nc(1); ny = dm%nc(2); nz = dm%nc(3)
+    cylindrical = dm%icoordinate == ICYLINDRICAL
+    ! Split the k-range across ranks; an empty slice is a no-op for MPI_MAX.
+    k_lo = (nrank*nz)/nproc + 1
+    k_hi = ((nrank+1)*nz)/nproc
+    ! Global scale first: every rank needs it to normalise the stencil loop.
+    scale = ZERO
+    if(k_lo <= k_hi) then
+      do d = 1, 3
+        do k = k_lo, k_hi
+          do j = 1, ny
+            do i = 1, nx
+              scale = max(scale, abs(b(i, j, k, d)))
+            end do
+          end do
+        end do
+      end do
+    end if
+    call MPI_ALLREDUCE(scale, res_global(1), 1, MPI_REAL_WP, MPI_MAX, MPI_COMM_WORLD, ierror)
+    scale = res_global(1)
+    if(scale <= ZERO) scale = ONE
+    ! The stencils are identical on every rank and cheap to build.
+    n = max(nx, ny, nz)
+    allocate(weights(5, n, 3), idx(5, n, 3), centres(n, 3))
+    length = [dm%lxx, dm%lyt-dm%lyb, dm%lzz]
+    lmin = minval(length)
+    ! On a cylinder the azimuthal step is r*dtheta, so the shortest physical
+    ! length uses the circumferential extent (outer radius * 2*pi).
+    if(cylindrical) lmin = min(length(1), length(2), dm%lyt*length(3))
+    centres(:nx, 1) = [( (real(i-1, WP)+HALF)*dm%h(1), i=1,nx )]
+    centres(:ny, 2) = dm%yc
+    centres(:nz, 3) = [( (real(k-1, WP)+HALF)*dm%h(3), k=1,nz )]
+    do d = 1, 3
+      n = dm%nc(d)
+      call bfield_derivative_stencil(centres(:n, d), length(d), dm%is_periodic(d), idx(:, :n, d), weights(:, :n, d))
+    end do
+    res = ZERO
+    if(k_lo <= k_hi) then
+      do k = k_lo, k_hi
+        theta = centres(k, 3)
+        c = cos_wp(theta); s = sin_wp(theta)
+        do j = 1, ny
+          do i = 1, nx
+            grad = ZERO
+            do d = 1, 3
+              value = b(i, j, k, d)/scale
+              do q = 1, 5
+                grad(d, 1) = grad(d, 1) + weights(q, i, 1) * (b(idx(q, i, 1), j, k, d)/scale - value)
+                grad(d, 2) = grad(d, 2) + weights(q, j, 2) * (b(i, idx(q, j, 2), k, d)/scale - value)
+                grad(d, 3) = grad(d, 3) + weights(q, k, 3) * (b(i, j, idx(q, k, 3), d)/scale - value)
+              end do
+              if(cylindrical) then
+                ! The stencil is in computational (x, r, theta) coordinates but the
+                ! stored components are Cartesian. Convert the derivatives, not B:
+                !   d/dy = c d/dr - s (1/r) d/dtheta
+                !   d/dz = s d/dr + c (1/r) d/dtheta
+                ! with c = cos(theta), s = sin(theta), so grad(:,:,2)->d/dy and
+                ! grad(:,:,3)->d/dz for the divergence and curl below.
+                p = grad(d, 3) * dm%rci(j)
+                grad(d, 3) = s*grad(d, 2) + c*p
+                grad(d, 2) = c*grad(d, 2) - s*p
+              end if
+            end do
+            res(1) = max(res(1), abs(grad(1, 1) + grad(2, 2) + grad(3, 3)))
+            res(2) = max(res(2), abs(grad(3, 2)-grad(2, 3)), abs(grad(1, 3)-grad(3, 1)), abs(grad(2, 1)-grad(1, 2)))
+          end do
+        end do
+      end do
+    end if
+    call MPI_ALLREDUCE(res, res_global, 2, MPI_REAL_WP, MPI_MAX, MPI_COMM_WORLD, ierror)
+    res = res_global
+    ! Multiply by lmin to turn the 1/length gradients of the normalised field
+    ! into dimensionless residuals comparable with B_curl_tol.
+    res = res*lmin
+    if(nrank == 0) write(*, '(2X,A,3(1X,ES14.6))') 'B_file normalized div, curl, tolerance:', &
+                                                  res(1), res(2), mh%B_curl_tol
+    if(maxval(res) > mh%B_curl_tol) &
+      call abort_bfield_load('B_file normalized curl/divergence exceeds B_curl_tol. '// &
+                             'The potential MHD model assumes no imposed current (curl B = 0) and div B = 0.')
+  end subroutine check_bfield_gradient_parallel
+
+!------------------------------------------------------------------------------
+!   Return the two cell indices bracketing node/face f of an axis with n cells.
+!   Periodic axes wrap; a non-periodic end face lies outside the cell range and
+!   is handled by the caller's extrapolation fraction.
+!------------------------------------------------------------------------------
+  subroutine bfield_face_bracket(f, n, periodic, lo, hi)
+    integer, intent(in) :: f, n
+    logical, intent(in) :: periodic
+    integer, intent(out) :: lo, hi
+
+    if(periodic .or. n == 1) then
+      lo = bfield_wrap(f-1, n)
+      hi = bfield_wrap(f, n)
+    else
+      ! Keep [lo, lo+1] inside 1..n; the caller extrapolates at the two ends.
+      lo = max(1, min(f-1, n-1))
+      hi = lo + 1
+    end if
+  end subroutine bfield_face_bracket
+
+!------------------------------------------------------------------------------
+!   File branch of the imposed field. The Cartesian field is read and validated
+!   once on rank 0, broadcast, then sampled onto the MAC staggered locations
+!   and the nine boundary-face arrays. In Cartesian geometry the components are
+!   stored as read; in cylindrical geometry they are rotated to (r*Br, Btheta)
+!   at every location, matching the uniform B_static branch. Cartesian
+!   components are interpolated before rotation so the axis and theta seam are
+!   treated correctly.
+!------------------------------------------------------------------------------
+  subroutine set_file_static_magnetic_field(mh, dm)
+    use, intrinsic :: iso_fortran_env, only : int64
+    use mpi, only : MPI_BCAST, MPI_COMM_WORLD, MPI_WTIME
+    use mpi_mod, only : nrank
+    use precision_mod, only : MPI_REAL_WP
+    use decomp_2d, only : DECOMP_INFO
+    use print_msg_mod, only : Print_error_msg
+    use udf_type_mod, only : t_mhd, t_domain
+    type(t_mhd), intent(inout) :: mh
+    type(t_domain), intent(in) :: dm
+    real(WP), allocatable :: b(:, :, :, :), fraction(:, :)
+    integer, allocatable :: lo(:, :), hi(:, :)
+    integer :: nx, ny, nz, nf, f, d, ierror
+    real(WP) :: y_left, y_right
+    real(WP) :: t_start, t_read, t_bcast, t_check
+    logical :: cylindrical
+
+    nx = dm%nc(1); ny = dm%nc(2); nz = dm%nc(3)
+    cylindrical = dm%icoordinate == ICYLINDRICAL
+    if(int(nx, int64)*ny*nz > huge(1)) call Print_error_msg('B_file component exceeds the MPI broadcast count limit.')
+    allocate(b(nx, ny, nz, 3))
+    t_start = MPI_WTIME()
+    if(nrank == 0) then
+      call read_bfield_file(trim(mh%B_file), b)
+      call check_bfield_file(b, mh, dm)
+      t_read = MPI_WTIME() - t_start
+      write(*, '(2X,A,3(1X,I0),2A)') 'Loaded B_file grid:', dm%nc, ' from ', trim(mh%B_file)
+    end if
+    ! Rank 0 owns the file; broadcast each component so it is parsed only once.
+    t_start = MPI_WTIME()
+    do d = 1, 3
+      call MPI_BCAST(b(:, :, :, d), nx*ny*nz, MPI_REAL_WP, 0, MPI_COMM_WORLD, ierror)
+    end do
+    t_bcast = MPI_WTIME() - t_start
+    ! Div/curl of the samples, same stencil as before but split across ranks.
+    t_start = MPI_WTIME()
+    call check_bfield_gradient_parallel(b, mh, dm)
+    t_check = MPI_WTIME() - t_start
+    if(nrank == 0) write(*, '(2X,A,F10.4,A,F10.4,A,F10.4,A)') &
+      'B_file read ', t_read, ' s, bcast ', t_bcast, ' s, div/curl check ', t_check, ' s'
+
+    ! Periodic pencils omit the repeated high node, but the two boundary
+    ! slots still refer to the two physical end planes.
+    nf = maxval(dm%np_geo)
+    allocate(lo(nf, 3), hi(nf, 3), fraction(nf, 3))
+    ! Per face: the bracketing cells (lo,hi) and the interpolation fraction from
+    ! lo to hi. Interior faces are midway (HALF); a stretched or cylindrical
+    ! radial axis uses the actual node spacing; non-periodic end faces get
+    ! -1/2 and 3/2, i.e. linear extrapolation of the two nearest cell centres.
+    do d = 1, 3
+      do f = 1, dm%np(d)
+        call bfield_face_bracket(f, dm%nc(d), dm%is_periodic(d), lo(f, d), hi(f, d))
+        fraction(f, d) = HALF
+        if(lo(f, d) == hi(f, d)) cycle
+        if(d == 2 .and. (cylindrical .or. dm%is_stretching(2))) then
+          y_left = dm%yc(lo(f, d)); y_right = dm%yc(hi(f, d))
+          if(hi(f, d) < lo(f, d)) y_left = y_left - (dm%lyt - dm%lyb)
+          fraction(f, d) = (dm%yp(f) - y_left) / (y_right - y_left)
+        else if(.not. dm%is_periodic(d)) then
+          if(f == 1) fraction(f, d) = -HALF
+          if(f == dm%np_geo(d)) fraction(f, d) = ONE+HALF
+        end if
+      end do
+      if(dm%is_periodic(d)) then
+        ! Periodic pencils drop the repeated high node; alias it to node 1.
+        f = dm%np_geo(d)
+        lo(f, d) = lo(1, d)
+        hi(f, d) = hi(1, d)
+        fraction(f, d) = fraction(1, d)
+      end if
+    end do
+
+    ! Fill each component's cell-centred field and its three boundary-face arrays.
+    call fill_component(1, dm%dpcc, mh%bx, mh%fbcx_bx, mh%fbcy_bx, mh%fbcz_bx)
+    call fill_component(2, dm%dcpc, mh%by, mh%fbcx_by, mh%fbcy_by, mh%fbcz_by)
+    call fill_component(3, dm%dccp, mh%bz, mh%fbcx_bz, mh%fbcy_bz, mh%fbcz_bz)
+
+  contains
+
+    subroutine fill_component(component, pencil, field, fbcx, fbcy, fbcz)
+      integer, intent(in) :: component
+      type(DECOMP_INFO), intent(in) :: pencil
+      real(WP), intent(out) :: field(:, :, :), fbcx(:, :, :), fbcy(:, :, :), fbcz(:, :, :)
+      integer :: i, j, k, s, x, y, z, face(3, 2)
+
+      ! Fill the cell-centred field on its own pencil, then the two physical
+      ! planes of each face array. Slots 3/4 duplicate 1/2 (second ghost layer),
+      ! following the uniform branch's convention.
+      face(:, 1) = 1
+      face(:, 2) = dm%np_geo
+      do k = 1, pencil%xsz(3)
+        z = pencil%xst(3)+k-1
+        do j = 1, pencil%xsz(2)
+          y = pencil%xst(2)+j-1
+          do i = 1, pencil%xsz(1)
+            field(i, j, k) = sample([pencil%xst(1)+i-1, y, z], component, component)
+          end do
+          do s = 1, 2
+            fbcx(s, j, k) = sample([face(1, s), y, z], component, 1)
+            fbcx(s+2, j, k) = fbcx(s, j, k)
+          end do
+        end do
+      end do
+      do k = 1, pencil%ysz(3)
+        z = pencil%yst(3)+k-1
+        do i = 1, pencil%ysz(1)
+          x = pencil%yst(1)+i-1
+          do s = 1, 2
+            fbcy(i, s, k) = sample([x, face(2, s), z], component, 2)
+            fbcy(i, s+2, k) = fbcy(i, s, k)
+          end do
+        end do
+      end do
+      do j = 1, pencil%zsz(2)
+        y = pencil%zst(2)+j-1
+        do i = 1, pencil%zsz(1)
+          x = pencil%zst(1)+i-1
+          do s = 1, 2
+            fbcz(i, j, s) = sample([x, y, face(3, s)], component, 3)
+            fbcz(i, j, s+2) = fbcz(i, j, s)
+          end do
+        end do
+      end do
+    end subroutine fill_component
+
+    ! Interpolate the Cartesian field at staggered point p. At most two
+    ! directions are off a cell centre: the component's own staggered direction
+    ! and, for face data, the face normal. Both are linear interpolations using
+    ! the precomputed fraction table.
+    real(WP) function sample(p, component, normal) result(value)
+      integer, intent(in) :: p(3), component, normal
+      integer :: first(3), second(3), c, d, cmin, cmax
+      real(WP) :: cart(3), w(3), a, ab, t, theta, br, btheta
+
+      first = p; second = p; w = ZERO
+      do d = 1, 3
+        if(d /= component .and. d /= normal) cycle
+        first(d) = lo(p(d), d)
+        second(d) = hi(p(d), d)
+        w(d) = fraction(p(d), d)
+      end do
+      cmin = component; cmax = component
+      if(cylindrical .and. component /= 1) then
+        cmin = 2; cmax = 3
+      end if
+      ! Interpolate Cartesian components before rotating. At most two directions
+      ! are face-centred; subtraction preserves a constant exactly.
+      do c = cmin, cmax
+        first(normal) = lo(p(normal), normal)
+        a = sample_component(first, second, c, component, w(component))
+        if(normal /= component) then
+          first(normal) = second(normal)
+          ab = sample_component(first, second, c, component, w(component))
+          a = a + w(normal)*(ab-a)
+        end if
+        cart(c) = a
+      end do
+      ! Azimuthal location follows the staggering: a node when either the
+      ! component or the sampled face is azimuthal (index 3), else a cell
+      ! centre. The top periodic node maps to theta = lzz.
+      if(cylindrical .and. component /= 1) then
+        t = real(p(3)-1, WP)
+        if(normal /= 3 .and. component /= 3) t = t + HALF
+        theta = t*dm%h(3)
+        if(normal == 3 .and. p(3) == dm%np_geo(3)) theta = dm%lzz
+        call cart_to_cyl_b(cart(2), cart(3), theta, br, btheta)
+        value = btheta
+        if(component == 2) value = dm%rp(p(2))*br
+      else
+        value = cart(component)
+      end if
+    end function sample
+
+    ! One-dimensional linear interpolation of Cartesian component c between the
+    ! cell at `first` and its neighbour at `second` along `axis`, weight w.
+    real(WP) function sample_component(first, second, c, axis, w) result(value)
+      integer, intent(in) :: first(3), second(3), c, axis
+      real(WP), intent(in) :: w
+      integer :: p(3)
+
+      p = first
+      p(axis) = second(axis)
+      value = b(first(1), first(2), first(3), c)
+      value = value + w*(b(p(1), p(2), p(3), c)-value)
+    end function sample_component
+  end subroutine set_file_static_magnetic_field
 
   subroutine cross_production_mhd(fl, mh, ab_cross_x, ab_cross_y, ab_cross_z, str, dm)
     use bc_dirichlet_mod

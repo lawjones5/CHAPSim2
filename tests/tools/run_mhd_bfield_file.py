@@ -177,19 +177,24 @@ def mhd_bundles(case, mesh):
     return bundles
 
 
-def compare(a, b, label, *, cross_rank=False):
+def compare(a, b, label, *, cross_rank=False, roundoff=False):
     require(a.keys() == b.keys(), f"{label}: output iterations differ")
     for iteration in a:
         for name in FIELDS:
             x, y = a[iteration][name], b[iteration][name]
-            if not cross_rank or name in IMPOSED:
+            if name in IMPOSED or (not cross_rank and not roundoff):
+                # Imposed fields come straight from the file/broadcast, so they
+                # must be bit-identical; other fields are exact only when asked.
                 require(x == y, f"{label}: {name} at {iteration} not bit-identical in float32")
             else:
                 x, y = array("f", x), array("f", y)
                 scale = max(map(abs, x + y))
                 delta = max(abs(u - v) for u, v in zip(x, y))
-                # Reductions in the flow/current solves can differ with layout.
-                require(delta <= 2e-12 + 2e-7 * scale,
+                # Derived fields are not bit-reproducible across separate MPI
+                # runs. The visu bundle is float32, so allow a few units in its
+                # last place (~1e-6 relative), not the double working precision.
+                limit = (2e-12 + 2e-7 * scale) if cross_rank else (1e-12 + 1e-6 * scale)
+                require(delta <= limit,
                         f"{label}: {name} at {iteration}: max difference {delta:.3e}, scale {scale:.3e}")
     print(f"PASS {label}: iterations {sorted(a)}", flush=True)
 
@@ -387,7 +392,7 @@ def exercise(work, args):
                  "--format", "binary", pipe=seed == PIPE)
         residuals(solve(from_file_bin, 4))
         compare(mhd_bundles(from_file_bin, mesh), mhd_bundles(from_file, mesh),
-                name + " ascii vs binary")
+                name + " ascii vs binary", roundoff=True)
 
     # Use the same noise-free initial flow at both layouts. MHD dynamics may
     # differ at reduction roundoff, but the imposed fields must match bitwise.
@@ -411,7 +416,8 @@ def exercise(work, args):
     log_bin = solve(harmonic4_bin, 4)
     check_harmonic_residuals(residuals(log_bin, seams=("x",)), *channel_mesh[:2])
     charge(harmonic4_bin, log_bin)
-    compare(mhd_bundles(harmonic4_bin, channel_mesh), bundles4, "harmonic ascii vs binary")
+    compare(mhd_bundles(harmonic4_bin, channel_mesh), bundles4, "harmonic ascii vs binary",
+            roundoff=True)
 
     pipe = stage(work, "pipe_quadrupole", PIPE, quiet=True, mhd=closed)
     centres, nodes = pipe_radii(work / "pipe_uniform", pipe_mesh[1])
@@ -428,7 +434,7 @@ def exercise(work, args):
              "--y-centres", str(centre_list_bin), "--format", "binary", pipe=True)
     residuals(solve(pipe_bin, 4), seams=("x", "theta"))
     compare(mhd_bundles(pipe_bin, pipe_mesh), mhd_bundles(pipe, pipe_mesh),
-            "pipe quadrupole ascii vs binary")
+            "pipe quadrupole ascii vs binary", roundoff=True)
 
     size = math.prod(small)
     zero = {(i, j, k): (0.0, 0.0, 0.0)

@@ -273,6 +273,13 @@ jobs:
         working-directory: tests
         run: ./run_smoke.sh
 
+      - name: Check the imposed magnetic-field file reader (ASCII and binary)
+        # Stages channel and pipe cases with B_profile=file, then checks that the
+        # ASCII and binary encodings give bit-identical imposed fields, that the
+        # analytic div/curl and periodic-seam diagnostics agree, and that every
+        # malformed-file path is rejected. Uses the mpirun from the installed MPI.
+        run: python3 tests/tools/run_mhd_bfield_file.py --exe bin/CHAPSim --timeout 300
+
   # ---------------------------------------------------------------------------
   # Tier 3 - standard regression against tests/tools/tolerances.json.
   # Not a required gate: it runs on pushes to dev and master and on explicit

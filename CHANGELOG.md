@@ -1,5 +1,22 @@
 # Changelog
 
+## Unreleased - 2026-12-08
+
+### Added
+
+- Added `B_profile = file` and `B_file` to `[mhd]` for steady imposed fields
+  sampled as Cartesian components at cell centres on Cartesian or cylindrical
+  meshes. `gen_bfield_dat.py` writes ASCII `i,j,k,Bx,By,Bz` records by default,
+  or a binary `CHAPBF01` header plus `Bx`/`By`/`Bz` blocks with `--format
+  binary`; the reader auto-detects both. Use `--y-centres` for profiles that
+  vary along a stretched y/r grid.
+  `B_curl_tol` controls the normalized discrete curl and divergence checks
+  (default `1e-3`; `-1` disables both). `B_closure_tol` optionally checks the
+  reconstructed periodic x seam and, on cylindrical meshes, the theta seam.
+- Added the cell-centred imposed components `bx_imposed`, `by_imposed`, and
+  `bz_imposed` to `write_visu_mhd`; cylindrical output uses solver components
+  `(Bx, r*Br, Btheta)`.
+
 ## v2.3.0 - 2026-11-13
 
 CPU release supporting the CHAPSim2 CPC paper. It collects the development

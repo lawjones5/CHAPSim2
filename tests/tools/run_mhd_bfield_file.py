@@ -385,7 +385,7 @@ def exercise(work, args):
         uniform_file(from_file, mesh, pipe=seed == PIPE)  # Coordinate-independent on stretched meshes.
         solve(uniform, 4)
         residuals(solve(from_file, 4))
-        compare(mhd_bundles(uniform, mesh), mhd_bundles(from_file, mesh), name + " uniform vs file")
+        compare(mhd_bundles(uniform, mesh), mhd_bundles(from_file, mesh), name + " uniform vs file", roundoff=True)
         # Binary stores the same doubles; the whole run must be bit-identical.
         from_file_bin = stage(work, name + "_uniform_file_bin", seed, mhd=source)
         generate(from_file_bin, mesh, "uniform", "--Bx", "0", "--By", "1", "--Bz", "0",

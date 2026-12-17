@@ -197,9 +197,10 @@ copy_restart_bins() {
 check_metrics_pair() {
   local cont_json="$1"
   local rest_json="$2"
+  local case_name="$3"
 
   # restart is "new", continuous is "ref"
-  python3 "${CHECK_TOOL}" "${rest_json}" "${cont_json}" "${TOL_FILE}"
+  python3 "${CHECK_TOOL}" "${rest_json}" "${cont_json}" "${TOL_FILE}" "${case_name}"
 }
 
 wants_stats_compare() {
@@ -347,7 +348,7 @@ for case in "${CASES[@]}"; do
     # -------------------------------------------------------------------------
     echo "  4) Compare metrics (restart vs continuous)"
     CASE_OK=1
-    if ! check_metrics_pair "${CONT_JSON}" "${REST_JSON}"; then
+    if ! check_metrics_pair "${CONT_JSON}" "${REST_JSON}" "${case}"; then
         echo "[FAIL ] ${case} (metrics check failed)"
         METRICS_FAILED_CASES+=("$case")
         CASE_OK=0

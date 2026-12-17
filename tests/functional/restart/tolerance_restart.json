@@ -43,5 +43,12 @@
   },
   "global energy balance": {
     "abs": 1e-12
+  },
+  "cases": {
+    "pipe_scp_inout": {
+      "bulk massflux gz": {
+        "abs": 1e-12
+      }
+    }
   }
 }

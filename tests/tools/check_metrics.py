@@ -40,7 +40,11 @@ except Exception as e:
 # has no reason to be zero. Every override applied is printed, so a loosened
 # tolerance can never pass silently.
 case_overrides = tol.pop(CASE_OVERRIDE_KEY, {})
-case_name = os.path.basename(os.path.dirname(os.path.abspath(sys.argv[2])))
+case_name = (
+    sys.argv[4]
+    if len(sys.argv) > 4
+    else os.path.basename(os.path.dirname(os.path.abspath(sys.argv[2])))
+)
 
 for key, entry in case_overrides.get(case_name, {}).items():
     tol[key] = entry
